@@ -10,7 +10,9 @@ Decided so far:
   every new user, and `auth/domain.py` doesn't know about them. `User` stays credentials only. See
   [Sign-up](#sign-up-every-user-starts-with-a-wallet-and-a-watchlist).
 - **Prices live in one table.** `coin` holds catalogue data only. Every price, including the current one, is
-  a row in `coin_price`, and the sync process only appends. See [Data model](#data-model).
+  a row in `coin_price`, and the sync process only appends prices. See [Data model](#data-model).
+- **The catalogue is a list of CoinGecko ids in the code**, and the sync process keeps `coin` in line with
+  it. The coin endpoints become read-only. See [Coin catalogue](#coin-catalogue).
 - **No backfill.** Prod will be recreated, and price history starts when the sync process first runs.
 
 The page `/home` (`web/src/app/(dashboard)/home/page.tsx`) is empty today. It should copy the left column of
@@ -38,7 +40,8 @@ Staking, and search. The `Buy` button in the watchlist only links to a future bu
 | --- | --- | --- |
 | `coin` table: catalogue data plus the current price, market cap, supplies, `last_updated` | [coins/orm.py](../vce/coins/orm.py) | Partly. The catalogue part stays. The market data moves out (see [Data model](#data-model)). No image, no history. Money columns are `Float`. |
 | CoinGecko client: `/coins/list`, `/coins/markets` | [coins/coingecko.py](../vce/coins/coingecko.py) | Yes. `/coins/markets` already returns `image`, and we drop it. |
-| `refresh_coins` service | [coins/services.py](../vce/coins/services.py) | Replaced by `refresh_prices`. **Nothing calls it** today, so stored prices never update. |
+| `refresh_coins` service | [coins/services.py](../vce/coins/services.py) | Replaced by `sync_coins`. **Nothing calls it** today, so stored prices never update. |
+| Coin endpoints: `POST /coins {symbol}`, `DELETE /coins/{id}`, `GET /coins/{symbol}` | [coins/router.py](../vce/coins/router.py) | No. Unauthenticated writes, and adding by symbol also adds look-alike tokens. Replaced by read-only endpoints (see [Coin catalogue](#coin-catalogue)). |
 | `CurrentUser` dependency | [auth/dependencies.py](../vce/auth/dependencies.py) | Yes. Every Home endpoint is per-user. |
 | `backendFetch` on the web side | `web/src/lib/backendApi.ts` | Yes. Server components can call the new endpoints. |
 
@@ -83,8 +86,9 @@ never disagree.
 | `last_updated` | ✓ | **dropped**: the newest `coin_price.ts` |
 | `market_cap`, `circulating_supply`, `total_supply` | ✓ | **dropped**: market data that Home doesn't use. Explore or a coin page can add them as `coin_price` columns when it needs them. |
 
-`coin` is written when a coin is added to the catalogue, and not by the sync process. With prod recreated, the
-migration just drops and adds columns: there is no data to move.
+`coin` is written only by the sync process, which keeps it in line with the list of ids in the code (see
+[Coin catalogue](#coin-catalogue)). It never touches prices. With prod recreated, the migration just drops and
+adds columns: there is no data to move.
 
 ### Prices (new): `coin_price`
 
@@ -214,11 +218,12 @@ vce/
 │   │                      CoinPrice(coin_id, ts, price)
 │   ├── orm.py             coin (− market columns), coin_price
 │   ├── repository.py      CoinRepository, CoinPriceRepository (add, latest, series)
-│   ├── coingecko.py       get_coins_data (catalogue), + get_prices
-│   ├── services.py        refresh_coins → refresh_prices (appends samples)
-│   ├── exceptions.py
-│   ├── schemas.py         CoinResponse (catalogue only)
-│   └── router.py          existing catalogue routes (to be locked down)
+│   ├── catalogue.py       CATALOGUE_COIN_IDS: the coins the exchange lists
+│   ├── coingecko.py       CoinMarket, get_markets (replaces get_coins_data, get_coin_ids_from_symbol)
+│   ├── services.py        sync_coins (replaces refresh_coins, add_coins, delete_coin), get_catalogue, get_coin
+│   ├── exceptions.py      CoinNotFound (InvalidCoinSymbol, CoinAlreadyExists go)
+│   ├── schemas.py         CoinResponse (catalogue only); CoinCreate goes
+│   └── router.py          read-only: GET /coins, GET /coins/{id}
 │
 ├── wallet/                entity package, like user: no router
 │   ├── domain.py          Wallet(user_id, cash, holdings), Holding(coin_id, amount),
@@ -245,7 +250,7 @@ vce/
 │   ├── services.py        get_watchlist, add_coin, remove_coin, reorder
 │   └── router.py          prefix /watchlist
 │
-├── scripts/sync.py        vce-sync: loop that calls coins.services.refresh_prices
+├── scripts/sync.py        vce-sync: loop that calls coins.services.sync_coins
 ├── orm.py                 + mappers for CoinPrice, Wallet, Holding, LedgerEntry, Watchlist, WatchlistItem
 └── uow.py                 + coin_prices, wallets, ledger, watchlists repositories
 ```
@@ -705,7 +710,9 @@ async def _add_new_account(user: User, uow: AbstractUnitOfWork) -> None:
   which `login_with_github` calls on a first GitHub login. Both call `_add_new_account` instead of
   `uow.users.add`. The commit stays where it is today.
 - `existing_ids` filters the default coins to those in the catalogue, because the watchlist rows have a
-  foreign key to `coin`.
+  foreign key to `coin`. The catalogue is only empty in the first seconds of a fresh deploy, before the sync
+  process's first run (see [Coin catalogue](#coin-catalogue)). A sign-up in that window gets an empty
+  watchlist, which is accepted.
 - If the commit hits the email or GitHub id unique constraint, the whole account rolls back. That leaves no
   orphan wallet.
 
@@ -747,7 +754,7 @@ The test folders mirror the packages, as `tests/auth/` and `tests/user/` do toda
 
 ```
 tests/
-├── coins/       test_services.py (refresh_prices appends samples, skips unchanged ones)
+├── coins/       test_services.py (sync_coins), test_coingecko.py (get_markets), test_router.py
 ├── wallet/      test_domain.py   (open, buy, sell, insufficient funds)
 ├── portfolio/   test_domain.py   (PortfolioHistory, Portfolio), test_services.py, test_router.py
 └── watchlist/   test_domain.py, test_services.py, test_router.py
@@ -851,15 +858,101 @@ display. It must not do arithmetic on JS floats.
 httpOnly. So `web` needs a route handler or server action that proxies `/portfolio/history` through
 `backendFetch`.
 
+## Coin catalogue
+
+Decided. The catalogue is the set of coins the exchange lists: those users can watch, hold and trade.
+
+**Today:**
+
+- `POST /coins {symbol}` downloads CoinGecko's full `/coins/list` on every call, then adds **every** coin with
+  that symbol, look-alike tokens included. It needs no login.
+- `DELETE /coins/{id}` needs no login either.
+- `GET /coins/{symbol}` returns a list, because symbols aren't unique.
+- `get_coins_data` sends no `per_page`, so CoinGecko's default of 100 would silently cut off a larger
+  catalogue.
+
+### The list: CoinGecko ids in the code
+
+`vce/coins/catalogue.py`:
+
+```python
+"""The coins the exchange lists, by CoinGecko id. The sync process keeps the coin table in line with this
+list. Changing it is a reviewed commit and a deploy, never an endpoint."""
+
+CATALOGUE_COIN_IDS = (
+    "bitcoin", "ethereum", "ripple", "binancecoin", "solana", "dogecoin", "cardano", "tron",
+    "chainlink", "avalanche-2", "stellar", "sui", "bitcoin-cash", "hedera-hashgraph", "litecoin",
+    "polkadot", "shiba-inu", "uniswap", "near", "aave",
+)
+```
+
+- **Ids, not symbols**, so a look-alike token can't get in.
+- **No stablecoins** (USDT, USDC). Cash is USD, so a coin pegged to 1 USD adds nothing to a virtual exchange.
+- **A typo is caught at runtime.** An id CoinGecko doesn't know is simply missing from its response, and the
+  sync logs a warning naming it.
+
+### Who writes `coin`: the sync process
+
+Each sync run already calls `/coins/markets` for these ids, and the response carries the catalogue fields
+(name, symbol, image, max supply) next to the price. So one call per run does both, in one transaction:
+
+1. **Upsert the catalogue:** insert coins that are missing, and update name, symbol, image and max supply if
+   CoinGecko changed them (`INSERT … ON CONFLICT (id) DO UPDATE`).
+2. **Append the prices** to `coin_price`, as in [Background price sync](#background-price-sync).
+
+The point of the one-table design still holds: prices live only in `coin_price`, and each table has one
+writer.
+
+**Why no seed script at API start.** A seed would need CoinGecko for names and images, so it would run
+`vce-migrate && vce-seed-coins && fastapi …`:
+- If CoinGecko were down or rate-limiting, the seed would fail and the API wouldn't start. Login and sign-up
+  would go down because of a third party.
+- `restart: always` would turn that into a crash loop, spending a CoinGecko credit on every retry.
+- Every deploy (Watchtower restarts the container) would depend on CoinGecko answering at that moment.
+
+The sync process already retries on failure, and the API never calls CoinGecko. So the API's startup depends
+only on the database, which it needs anyway.
+
+**A fresh deploy:**
+
+1. `db` starts, then `api` migrates and starts. The catalogue is empty, but the API works.
+2. `sync` starts. Its first runs fail until the migrations are done, log the error, and retry.
+3. The first successful run fills `coin` with the 20 coins and stores their first prices.
+4. Later runs update the catalogue fields if CoinGecko changed them, and append prices.
+
+**Accepted gap:** a sign-up between steps 1 and 3 gets an empty default watchlist, because Bitcoin and
+Ethereum aren't in `coin` yet (see
+[Sign-up](#sign-up-every-user-starts-with-a-wallet-and-a-watchlist)). On a fresh deploy that window is
+seconds. Closing it would take a data migration with hardcoded rows for the default coins, which isn't worth
+it.
+
+### Endpoints: read-only
+
+| Today | After |
+| --- | --- |
+| `POST /coins {symbol}` | **removed**, with `add_coins`, `get_coin_ids_from_symbol`, `CoinCreate`, `InvalidCoinSymbol`, `CoinAlreadyExists` |
+| `DELETE /coins/{id}` | **removed**, with `delete_coin` |
+| `GET /coins/{symbol}` | **replaced** by `GET /coins` (the whole catalogue, for the watchlist's "add coin" picker and a future Explore page) and `GET /coins/{id}` (404 for an unknown id) |
+
+The responses carry catalogue fields only (`CoinResponse`: id, name, symbol, image URL, max supply). They need
+no login, because the catalogue is public market data.
+
+### Removing a coin
+
+Taking an id out of the list stops its upserts and price updates, but keeps its `coin` row, because holdings,
+ledger entries and watchlists reference it. Anyone holding it would see a frozen price. So **only remove a coin
+nobody holds**. With 20 well-known coins this isn't expected to happen, so nothing is built for it now.
+
 ## Background price sync
 
 Today nothing refreshes prices. The Home screen needs a periodic job that runs every 1 to 5 minutes:
 
-1. Read the coin ids.
-2. Make one `/coins/markets` call (`per_page` up to 250, so one call covers the catalogue).
-3. Insert one `coin_price` row per coin.
+1. Take the ids from `CATALOGUE_COIN_IDS`.
+2. Call `/coins/markets` with up to 250 ids per call (`per_page=250`), so one call covers 20 coins.
+3. Upsert the catalogue rows (see [Coin catalogue](#coin-catalogue)), and insert one `coin_price` row per
+   coin.
 
-**The sync only appends.** It never updates `coin` and never updates a `coin_price` row.
+**Prices are only appended.** The sync never updates a `coin_price` row.
 
 - **The sample's `ts` is CoinGecko's `last_updated`, not our clock.** The insert is
   `ON CONFLICT (coin_id, ts) DO NOTHING`, so a coin CoinGecko hasn't updated since the last tick adds no row.
@@ -873,9 +966,8 @@ Today nothing refreshes prices. The Home screen needs a periodic job that runs e
 
 ### Changes to the `coins` package
 
-Phase 1 splits `coins` into catalogue and prices. `refresh_coins` becomes `refresh_prices`, because it no
-longer touches the coins themselves. It keeps its shape: two short transactions, with CoinGecko called
-between them.
+Phase 1 splits `coins` into catalogue and prices. `sync_coins` replaces `refresh_coins`, and the
+add-by-symbol and delete code goes (see [Coin catalogue](#coin-catalogue)).
 
 **Domain** (`coins/domain.py`):
 
@@ -900,41 +992,113 @@ class CoinPrice:
         self.price = price
 ```
 
-**CoinGecko adapter** (`coins/coingecko.py`): both functions read `/coins/markets`.
+**CoinGecko adapter** (`coins/coingecko.py`): one function, `get_markets`, replaces `get_coins_data` and
+`get_coin_ids_from_symbol`. It returns each coin's catalogue data and current price, parsed from the same
+`/coins/markets` response.
 
-- `get_coins_data(coin_client, ids) -> list[Coin]` stays, returning catalogue fields only (+ `image`). It's
-  used when a coin is added.
-- `get_prices(coin_client, ids) -> list[CoinPrice]` is new. It skips any coin whose `current_price` or
-  `last_updated` is `null`, so the service never sees an incomplete sample.
-- The response is parsed with `json.loads(res.text, parse_float=Decimal)`, so prices arrive as `Decimal`
-  with no float in between.
+```python
+MARKETS_PAGE_SIZE = 250  # CoinGecko's maximum per_page
+
+
+@dataclass(frozen=True, config=ConfigDict(arbitrary_types_allowed=True))  # pydantic.dataclasses
+class CoinMarket:
+    """One coin as CoinGecko's /coins/markets describes it: its catalogue data, and its current price unless
+    CoinGecko gave no price or no time for it."""
+
+    coin: Coin
+    price: CoinPrice | None
+
+    @classmethod
+    def from_json(cls, item: dict) -> Self:
+        coin = Coin(
+            id=item["id"], name=item["name"], symbol=item["symbol"],
+            image_url=item["image"], max_supply=item["max_supply"],
+        )
+        if item["current_price"] is None or item["last_updated"] is None:
+            return cls(coin=coin, price=None)
+        price = CoinPrice(
+            coin_id=item["id"], ts=datetime.fromisoformat(item["last_updated"]), price=item["current_price"]
+        )
+        return cls(coin=coin, price=price)
+
+
+async def get_markets(
+    coin_client: AsyncClient, ids: Sequence[str], vs_currency: str = VS_CURRENCY
+) -> list[CoinMarket]:
+    """The coins CoinGecko knows among ids. An unknown id is simply missing from the result."""
+    markets = []
+    for start in range(0, len(ids), MARKETS_PAGE_SIZE):
+        batch = ids[start : start + MARKETS_PAGE_SIZE]
+        res = await coin_client.get(
+            "/coins/markets",
+            params={"ids": ",".join(batch), "vs_currency": vs_currency, "per_page": MARKETS_PAGE_SIZE},
+        )
+        res.raise_for_status()
+        items = json.loads(res.text, parse_float=Decimal)  # Decimal straight from the JSON text, no float
+        markets += [CoinMarket.from_json(item) for item in items]
+    return markets
+```
+
+- **One parse, two uses.** `sync_coins` upserts `m.coin` and appends `m.price` from the same response.
+- **`price` is `None` rather than the coin skipped.** A coin without a current price is still a valid
+  catalogue entry. Only its price sample is left out.
+- **`CoinMarket` is a pydantic dataclass,** as `AGENTS.md` asks for non-mapped classes.
+  `arbitrary_types_allowed` lets it hold the mapped `Coin` and `CoinPrice`, with their types checked. It
+  lives in `coingecko.py` because it describes CoinGecko's response, not a domain concept.
+- **Prices are `Decimal` from the JSON text** (`parse_float=Decimal`), so no float rounding ever happens.
+- **`raise_for_status()`.** Today's code would parse an error response, e.g. a rate-limit message, as coin
+  data. Now an error ends the run, and the sync loop logs it and retries.
+- **Checked by running it** against a fake CoinGecko: a coin without a price comes back with `price=None`,
+  and an unknown id is missing from the result.
 
 **Service** (`coins/services.py`):
 
 ```python
-async def refresh_prices(uow: AbstractUnitOfWork, coin_client: AsyncClient) -> None:
-    """Add each stored coin's current CoinGecko price to its history. Two short transactions, read and write,
-    so that no database connection is held while CoinGecko answers."""
+async def sync_coins(uow: AbstractUnitOfWork, coin_client: AsyncClient) -> None:
+    """Bring the catalogue in line with CATALOGUE_COIN_IDS and append each coin's current price. CoinGecko is
+    asked first, outside the transaction, so no database connection is held while it answers."""
+    markets = await get_markets(coin_client, CATALOGUE_COIN_IDS)
+    missing = set(CATALOGUE_COIN_IDS) - {m.coin.id for m in markets}
+    if missing:
+        LOGGER.warning("CoinGecko returned no data for %s", sorted(missing))
     async with uow:
-        ids = await uow.coins.list_ids()
-    if not ids:
-        return
-    prices = await get_prices(coin_client, ids)
-    async with uow:
-        await uow.coin_prices.add(prices)
+        await uow.coins.upsert([m.coin for m in markets])
+        await uow.coin_prices.add([m.price for m in markets if m.price is not None])
         await uow.commit()
+
+
+async def get_catalogue(uow: AbstractUnitOfWork) -> list[Coin]: ...
+
+
+async def get_coin(id: str, uow: AbstractUnitOfWork) -> Coin:
+    """Raises CoinNotFound."""
 ```
 
-`add_coins` stores only the catalogue entry. The coin's first price arrives with the next sync run, at most
-one interval later. Until then its price is `null`, which every reader handles anyway.
+- **One transaction, coins first.** A new coin is upserted before its first price is inserted, so the price's
+  foreign key is always satisfied.
+- **No read before the CoinGecko call.** The list in the code says which coins to fetch, so the sync no
+  longer reads ids from the database. That makes it one transaction instead of `refresh_coins`' two.
 
 **Repositories** (`coins/repository.py`):
 
 ```python
-class CoinRepository:
-    ...  # add, exists, get_by_symbol, get_by_id, list, delete stay; update_market_data goes
+CATALOGUE_FIELDS = ("name", "symbol", "image_url", "max_supply")
 
-    async def list_ids(self) -> list[str]: ...
+
+class CoinRepository:
+    ...  # get_by_id and list stay; add, exists, get_by_symbol, delete and update_market_data go
+
+    async def upsert(self, coins: Sequence[Coin]) -> None:
+        """Insert new coins, and update the catalogue fields of stored ones."""
+        if not coins:
+            return
+        stmt = insert(coin_table)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["id"], set_={f: stmt.excluded[f] for f in CATALOGUE_FIELDS}
+        )
+        await self.session.execute(
+            stmt, [{"id": c.id, **{f: getattr(c, f) for f in CATALOGUE_FIELDS}} for c in coins]
+        )
 
     async def existing_ids(self, ids: Iterable[str]) -> list[str]:
         """Which of these ids are in the catalogue, in the given order. Used for the default watchlist."""
@@ -974,21 +1138,30 @@ class CoinPriceRepository:
   query shown under [Data model](#data-model).
 - **`DISTINCT ON` is fine in `series`**, because there it runs over one coin's rows inside `[start, end)`.
   Only an unbounded "newest per coin" must not use it.
-- **`insert` is `sqlalchemy.dialects.postgresql.insert`**, for `ON CONFLICT DO NOTHING`. `CoinPrice` is
-  inserted with Core, not `session.add`, because `session.add` would fail the whole transaction on the first
-  duplicate instead of skipping it. `CoinPrice` is still mapped, for the reads.
+- **`insert` is `sqlalchemy.dialects.postgresql.insert`**, for `ON CONFLICT`. Both writes use Core, not
+  `session.add`: `session.add` would fail the whole transaction on the first existing row instead of skipping
+  (`coin_price`) or updating it (`coin`). Both classes are still mapped, for the reads.
+- **`upsert` was compiled against SQLAlchemy 2.0.40.** It produces `INSERT INTO coin … ON CONFLICT (id) DO
+  UPDATE SET name = excluded.name, symbol = excluded.symbol, image_url = excluded.image_url, max_supply =
+  excluded.max_supply`.
 - **`CoinResponse`** (the coin endpoints) returns catalogue fields only. Prices reach the web app through
   `/portfolio` and `/watchlist`.
-- **`uow.py`** gets `coin_prices: CoinPriceRepository`. `tests/fakes.py` gets the matching fake, which keeps
-  prices in a dict keyed by `(coin_id, ts)` so that a duplicate is skipped, as in Postgres.
+- **`uow.py`** gets `coin_prices: CoinPriceRepository`. `tests/fakes.py` gets the matching fakes: coins in a
+  dict keyed by id (an upsert replaces the catalogue fields), and prices in a dict keyed by `(coin_id, ts)` so
+  that a duplicate is skipped, as in Postgres.
 
-**Tests:**
+**Tests** (replacing today's add, get, delete and refresh tests):
 - `tests/coins/test_services.py`:
-  - a refresh adds one price per coin;
-  - a coin with a `null` price or time adds none;
-  - a second refresh with an unchanged `last_updated` adds nothing;
-  - a refresh doesn't change `coin`.
-- `tests/coins/test_coingecko.py`: `get_prices` parses prices as `Decimal` and skips incomplete coins.
+  - a sync stores every listed coin and one price per coin;
+  - a coin with a `null` price or time is catalogued, but adds no price;
+  - a second sync with an unchanged `last_updated` adds no price;
+  - a sync updates a stored coin whose name or image changed;
+  - an id CoinGecko doesn't return is logged and skipped;
+  - `get_coin` raises `CoinNotFound` for an unknown id.
+- `tests/coins/test_coingecko.py`: `get_markets` parses prices as `Decimal`, returns `price=None` for an
+  incomplete coin, batches more than 250 ids, and raises on an error response.
+- `tests/coins/test_router.py`: `GET /coins` and `GET /coins/{id}` (404 for an unknown id), following the
+  `fastapi-router` skill.
 - `latest` and `series` are SQL, so their tests need Postgres. The rest of the suite runs without a database,
   so these are left for a later integration-test setup. Until then the fake implements `latest(…, at=…)` with
   the same semantics.
@@ -1004,7 +1177,7 @@ sync process (every 5 min)            API (on each request)
 ──────────────────────────            ─────────────────────
 CoinGecko /coins/markets              GET /portfolio, /watchlist, …
    ↓                                     ↓
-append coin_price  ────────── DB ────▶  read coin + coin_price
+upsert coin, append coin_price ─ DB ─▶  read coin + coin_price
 ```
 
 **Script** (`vce/scripts/sync.py`, next to `migrate.py`):
@@ -1018,7 +1191,7 @@ import logging
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from vce.coins.services import refresh_prices
+from vce.coins.services import sync_coins
 from vce.orm import start_orm_mappers
 from vce.settings import BACKEND_DB_URL, COIN_API_URL, COIN_SYNC_INTERVAL_SECONDS
 from vce.uow import SqlAlchemyUnitOfWork
@@ -1035,7 +1208,7 @@ async def run() -> None:
         async with AsyncClient(base_url=COIN_API_URL) as coin_client:
             while True:
                 try:
-                    await refresh_prices(SqlAlchemyUnitOfWork(sessionmaker), coin_client)
+                    await sync_coins(SqlAlchemyUnitOfWork(sessionmaker), coin_client)
                 except Exception:
                     # CoinGecko down, rate-limited, or the DB not migrated yet: try again next tick
                     LOGGER.exception("Price sync failed")
@@ -1049,7 +1222,7 @@ def main() -> None:
     asyncio.run(run())
 ```
 
-- **It reuses the API's code paths.** The `refresh_prices` service (see
+- **It reuses the API's code paths.** The `sync_coins` service (see
   [Changes to the `coins` package](#changes-to-the-coins-package)), the unit of work and the ORM mappers, so
   the sync has no database code of its own. It builds the engine and the CoinGecko client the way the `lifespan`
   in `app.py` does.
@@ -1111,12 +1284,11 @@ the `x-cg-demo-api-key` header.
 
 ## Prerequisites and risks
 
-- **The coin endpoints are unauthenticated.** Today anyone can `POST` or `DELETE /coins`. Once holdings
-  reference coins, `DELETE` either fails on the `RESTRICT` FK or, worse, would cascade into watchlists. Lock
-  these endpoints down (admin-only or a CLI script) before phase 2.
-- **Symbols aren't unique.** `POST /coins {symbol: "eth"}` adds *every* CoinGecko coin with that symbol,
-  including look-alike tokens. Proposal: seed a curated catalogue by CoinGecko id, e.g. the top 50 by market
-  cap, from a script.
+- **The unauthenticated coin endpoints and adding by symbol** are resolved by the
+  [Coin catalogue](#coin-catalogue): the catalogue is a list of ids in the code, and the endpoints become
+  read-only. This lands in phase 1, before any holding can reference a coin.
+- **Removing a coin someone holds** would freeze its price for them. Rule: only remove a coin nobody holds
+  (see [Removing a coin](#removing-a-coin)).
 - **Single quote currency.** Everything is valued in `VS_CURRENCY` (`usd`). Coinbase shows the user's local
   currency, and per-user currency is out of scope.
 - **Stale prices.** If the sync process stops, Home silently shows old values. `/portfolio` returns
@@ -1133,7 +1305,8 @@ the `x-cg-demo-api-key` header.
   for buys, sells and insufficient funds.
   `Portfolio` for the 24 h changes, including a coin with no price 24 h ago (`null`, not a shorter change).
 - **Services:** the grant on sign-up for both password and GitHub accounts, watchlist add/remove/reorder
-  idempotency, reorder with a different set (409), `refresh_prices` appending samples.
+  idempotency, reorder with a different set (409), `sync_coins` upserting the catalogue and appending
+  prices.
 - **Routers:** 401 without a token, 422 on an unknown range, the response shapes.
 
 ## Open decisions
