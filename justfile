@@ -21,6 +21,11 @@ migrate:
     @echo "Running migrations..."
     @cd api && uv run --env-file ../api/.env alembic upgrade head
 
+# Run the backend tests; starts the dev db container, which also hosts the test database (vce_test).
+test *args:
+    @docker compose {{dev_compose}} up -d db
+    @cd api && uv run pytest {{args}}
+
 # Check alembic migrations are needed.
 checkmig:
     echo "Check migrations"

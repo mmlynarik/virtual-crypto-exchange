@@ -52,3 +52,8 @@ ignore_missing_imports = true
 check_untyped_defs = true
 strict_equality = false
 exclude = ["^notebooks/", "migrations/"]
+
+[tool.pytest.ini_options]
+markers = [
+    "db: needs the Postgres test database on the dev db container (`just test` starts it; skip with -m 'not db')",
+]

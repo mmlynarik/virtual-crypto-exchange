@@ -15,7 +15,12 @@ Backend-level guidance for coding agents working in `Virtual Crypto Exchange API
 
 - Migration check: `just checkmig`
 - Apply migrations (when needed): `just migrate`
-- Tests: `uv run pytest`
+- Tests: `just test` (from the repo root). It starts the dev `db` container, which hosts the test database
+  `vce_test`; the tests marked `db` need it. Without Docker: `uv run pytest -m "not db"`.
+- Database tests: `async def`, with `pytestmark = [pytest.mark.anyio, pytest.mark.db]`, using the `uow` or
+  `sessionmaker` fixture from `tests/conftest.py`. Each test runs in an outer transaction that is rolled back;
+  services' commits become savepoints. So no real lock contention (keep that on the fakes), and Postgres's
+  `now()` is the same throughout a test.
 - CI parity lint/format: `uv run pre-commit run --all-files`
 - Other project commands: `justfile` (semantically named targets for common tasks)
 
@@ -32,6 +37,11 @@ Backend-level guidance for coding agents working in `Virtual Crypto Exchange API
     shared by its callers, not a class holding only static methods.
 - Write tests first. For each change, write or update the tests, run them and see them fail for the
   expected reason, then implement until they pass.
+- Imports go at the top of the module, never inside functions, methods or fixtures, in tests and
+  `conftest.py` too. If something must happen before a module is imported, do it before the importing module
+  loads rather than deferring the import: e.g. the test environment (`JWT_SECRET_KEY`, which `vce.settings`
+  reads on import) is set in `api/conftest.py`, which pytest loads before `tests/conftest.py` and the test
+  modules.
 
 ## Skill routing
 
@@ -44,3 +54,6 @@ Backend-level guidance for coding agents working in `Virtual Crypto Exchange API
 - Before destructive actions, confirm clearly and keep the impact as small as possible.
 - Read relevant files in `docs/` before implementing unfamiliar features.
 - When implementation details are uncertain or version-sensitive, use MCP tools to fetch authoritative external references and validate against repository patterns.
+- Never commit before the user has reviewed the changes and said to commit. Leave finished work uncommitted
+  and unstaged, so it shows in VS Code's Source Control view, and list the changed files with one line each on
+  what changed. Don't paste diffs into replies: the user reviews them in VS Code.

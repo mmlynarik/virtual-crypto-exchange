@@ -122,13 +122,21 @@ just rundev --build    # rebuild the images first, after changing dependencies
 
 ### Tests and checks
 
-Prerequisites: steps 3 and 4 of the development environment. The tests need no database.
+Prerequisites: steps 1 to 4 of the development environment, and Docker.
 
 ```sh
-cd api && uv run pytest                          # backend tests
+just test                                        # backend tests, including those against Postgres
+cd api && uv run pytest -m "not db"              # backend tests that need no database (no Docker)
 cd api && uv run pre-commit run --all-files      # lint, format and type check: the hooks run on commit
 cd web && npm test                               # frontend tests (vitest)
 ```
+
+The backend tests marked `db` run against a database of their own, `vce_test`, on the dev `db` container
+(`localhost:5433`). `just test` starts that container. Each run drops and recreates `vce_test` and applies
+the migrations to it, so the dev database is never touched. Each test runs inside a transaction that is
+rolled back afterwards. To use another server, set `TEST_DATABASE_URL`; its database name must end in
+`_test`, because the run drops it. Run one test session at a time: a second one would drop the database
+under the first.
 
 ### Production
 
