@@ -23,7 +23,6 @@ migrate:
 
 # Run the backend tests; starts the dev db container, which also hosts the test database (vce_test).
 test *args:
-    @docker compose {{dev_compose}} up -d db
     @cd api && uv run pytest {{args}}
 
 # Check alembic migrations are needed.
