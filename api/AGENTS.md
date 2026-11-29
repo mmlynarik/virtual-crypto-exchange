@@ -15,8 +15,8 @@ Backend-level guidance for coding agents working in `Virtual Crypto Exchange API
 
 - Migration check: `just checkmig`
 - Apply migrations (when needed): `just migrate`
-- Tests: `just test` (from the repo root). It starts the dev `db` container, which hosts the test database
-  `vce_test`; the tests marked `db` need it. Without Docker: `uv run pytest -m "not db"`.
+- Tests: `just test` (from the repo root). The tests marked `db` need the dev `db` container running, because
+  it hosts the test database `vce_test`; `just test` doesn't start it. Without Docker: `uv run pytest -m "not db"`.
 - Database tests: `async def`, with `pytestmark = [pytest.mark.anyio, pytest.mark.db]`, using the `uow` or
   `sessionmaker` fixture from `tests/conftest.py`. Each test runs in an outer transaction that is rolled back;
   services' commits become savepoints. So no real lock contention (keep that on the fakes), and Postgres's

@@ -74,7 +74,8 @@ queries, CHECK constraints and the migrations. The rest of the suite keeps runni
   - A clear stop with a hint when the `db` container isn't reachable.
 - **Running the tests:**
   - A `db` marker, registered in `api/pyproject.toml`. `-m "not db"` skips the database tests.
-  - A `just test` recipe that starts the `db` container, then runs pytest.
+  - A `just test` recipe that runs pytest. It doesn't start the `db` container: that's left to `just rundev`
+    or `docker compose … up -d db`, so a test run never touches the dev containers.
 - **First database tests**, on code that already exists:
   - `UsersRepository`, the email-lowercase CHECK constraint, and a `UniqueViolation` inside the outer
     transaction;

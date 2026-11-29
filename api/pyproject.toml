@@ -8,7 +8,7 @@ requires-python = ">=3.14.0"
 dependencies = [
     "alembic==1.20.1",
     "asyncpg==0.32.0",
-    "fastapi[standard]==0.115.12",
+    "fastapi[standard-no-fastapi-cloud-cli]==0.165.0",
     "httpx==0.28.1",
     "pyjwt==2.15.1",
     "sqlalchemy[asyncio]==2.0.40",
@@ -55,5 +55,5 @@ exclude = ["^notebooks/", "migrations/"]
 
 [tool.pytest.ini_options]
 markers = [
-    "db: needs the Postgres test database on the dev db container (`just test` starts it; skip with -m 'not db')",
+    "db: needs the Postgres test database on the running dev db container (skip with -m 'not db')",
 ]

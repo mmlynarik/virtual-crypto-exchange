@@ -14,8 +14,10 @@ router predates these rules (see "Known deviations"); don't copy its patterns.
   `exceptions.py` and `dependencies.py`.
 - A router declares its own prefix and OpenAPI tag: `router = APIRouter(prefix="/auth", tags=["auth"])`.
   Paths inside are relative (`/login`, `/github/link-pending`). Use kebab-case for multi-word paths.
-- `vce/app.py` only does `app.include_router(...)`. The app has `root_path="/api"`, so don't put `/api`
-  into routes.
+- `vce/app.py` only includes routers: each domain router goes into `api_router`
+  (`APIRouter(prefix="/api")`), which is included into the app. That's the one place `/api` is set, so don't
+  put it into a domain router's prefix or routes. Don't use `FastAPI(root_path=...)` (deprecated) or the
+  server's `--root-path` (it expects a proxy that strips `/api`, and none does).
 - App-wide resources (the sessionmaker, one `httpx.AsyncClient` per upstream API) are created in the `lifespan` in
   `app.py` and read from `request.state` by dependencies. Routes never create clients, engines or
   sessions.

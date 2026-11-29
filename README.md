@@ -132,11 +132,12 @@ cd web && npm test                               # frontend tests (vitest)
 ```
 
 The backend tests marked `db` run against a database of their own, `vce_test`, on the dev `db` container
-(`localhost:5433`). `just test` starts that container. Each run drops and recreates `vce_test` and applies
-the migrations to it, so the dev database is never touched. Each test runs inside a transaction that is
-rolled back afterwards. To use another server, set `TEST_DATABASE_URL`; its database name must end in
-`_test`, because the run drops it. Run one test session at a time: a second one would drop the database
-under the first.
+(`localhost:5433`), so start that container first: `just rundev` does, or on its own
+`docker compose --env-file .env.dev -f docker-compose-dev.yaml up -d db`. Each run drops and recreates
+`vce_test` and applies the migrations to it, so the dev database is never touched. Each test runs inside a
+transaction that is rolled back afterwards. To use another server, set `TEST_DATABASE_URL`; its database name
+must end in `_test`, because the run drops it. Run one test session at a time: a second one would drop the
+database under the first.
 
 ### Production
 
