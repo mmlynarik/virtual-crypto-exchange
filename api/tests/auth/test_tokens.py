@@ -122,8 +122,9 @@ def test_expired_token_rejected():
 
 
 def test_bad_signature_rejected():
+    wrong_key = "other-secret-other-secret-0123456789"
     token = jwt.encode(
-        {"userId": str(USER_ID), "type": "access", "aud": JWT_AUDIENCE}, "other-secret", algorithm="HS256"
+        {"userId": str(USER_ID), "type": "access", "aud": JWT_AUDIENCE}, wrong_key, algorithm="HS256"
     )
     with pytest.raises(InvalidToken):
         decode_token(token, expected_type="access")

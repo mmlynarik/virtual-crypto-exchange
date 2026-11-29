@@ -2,7 +2,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -34,7 +34,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[dict[str, Any]]:
         await engine.dispose()
 
 
-app = FastAPI(root_path="/api", lifespan=lifespan, title="Virtual Crypto Exchange")
+app = FastAPI(lifespan=lifespan, title="Virtual Crypto Exchange")
 
 origins = ["http://localhost:3000", "https://localhost:3000"]
 
@@ -46,8 +46,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(coin_router)
-app.include_router(auth_router)
+api_router = APIRouter(prefix="/api")
+api_router.include_router(coin_router)
+api_router.include_router(auth_router)
+
+app.include_router(api_router)
 
 
 @app.get("/")
