@@ -16,6 +16,7 @@ Decided so far:
 - **No backfill.** Prod will be recreated, and price history starts when the sync process first runs.
 - **Database tests** run against a `vce_test` database on the dev Postgres container, each test inside an
   outer transaction that services' commits turn into savepoints. See [Database tests](#database-tests).
+- **Phase 1 is backend only.** It doesn't touch the web app. See [Proposed phases](#proposed-phases).
 
 The page `/home` (`web/src/app/(dashboard)/home/page.tsx`) is empty today. It should copy the left column of
 Coinbase's Home.
@@ -65,7 +66,10 @@ Only the Watchlist (section 4) depends on market data alone.
 ## Proposed phases
 
 1. **Market data.** Split the coin table into catalogue (`coin`) and prices (`coin_price`), run the sync
-   process, and add the watchlist. The watchlist works end to end after this phase.
+   process, and add the watchlist. **Backend only:** the phase ends at tested endpoints (`GET /coins`,
+   `GET /coins/{id}`, the `/watchlist` routes) and a running sync process. The web app's watchlist is planned
+   separately, once these endpoints exist. The steps, PRs and release plan are in
+   [home-screen-phase-1-plan.md](home-screen-phase-1-plan.md).
 2. **Ledger and balances.** Add the transaction ledger, balances and the sign-up grant, plus `GET /portfolio`
    and `GET /portfolio/history`. The header, Cash section and chart now work. Crypto shows an empty state.
 3. **Market buy / sell.** Add one service and an endpoint, with the right-column UI or a dev-only call. The
