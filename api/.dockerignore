@@ -63,6 +63,7 @@ venv.bak/
 
 # Tests
 tests/
+conftest.py
 
 # Spyder project settings
 .spyderproject

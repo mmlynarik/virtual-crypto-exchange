@@ -1,6 +1,6 @@
 # Plan: Home screen, phase 1 (market data and watchlist)
 
-Status: **planned**. Nothing implemented.
+Status: **in progress**. Step 1 is done; the table below tracks each step.
 
 Phase 1 of [home-screen-analysis.md](home-screen-analysis.md), which holds the design. This file only orders the
 work. Phase 1 is backend only: it ends at tested endpoints (`GET /coins`, `GET /coins/{id}`, the `/watchlist`
@@ -23,15 +23,15 @@ routes) and a running sync process.
   line under the title maps to the issue's fields (branch, blocking relations). **Release** is plan context:
   post it on the issue as a comment.
 
-| # | Issue title | Branch | Blocked by | Manual release step |
-| --- | --- | --- | --- | --- |
-| 1 | Step 1 · Database tests against Postgres | `home/1-test-db` | — | — |
-| 2 | Step 2 · Coin catalogue and price history | `home/2-coin-catalogue` | 1 | — |
-| 3 | Step 3 · Price sync process | `home/3-sync-process` | 2 | **Yes:** start `sync` on the server |
-| 4 | Step 4 · Price series | `home/4-price-series` | 2 | — |
-| 5 | Step 5 · Watchlist domain and tables | `home/5-watchlist-storage` | 2 | — |
-| 6 | Step 6 · Default watchlist at sign-up | `home/6-default-watchlist` | 5 | **Yes:** recreate the prod database |
-| 7 | Step 7 · Watchlist endpoints | `home/7-watchlist-endpoints` | 4, 6 | — |
+| # | Issue title | Branch | Blocked by | Manual release step | Status |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Step 1 · Database tests against Postgres | `home/1-test-db` | — | — | done |
+| 2 | Step 2 · Coin catalogue and price history | `home/2-coin-catalogue` | 1 | — | — |
+| 3 | Step 3 · Price sync process | `home/3-sync-process` | 2 | **Yes:** start `sync` on the server | — |
+| 4 | Step 4 · Price series | `home/4-price-series` | 2 | — | — |
+| 5 | Step 5 · Watchlist domain and tables | `home/5-watchlist-storage` | 2 | — | — |
+| 6 | Step 6 · Default watchlist at sign-up | `home/6-default-watchlist` | 5 | **Yes:** recreate the prod database | — |
+| 7 | Step 7 · Watchlist endpoints | `home/7-watchlist-endpoints` | 4, 6 | — | — |
 
 Steps 3, 4 and 5 only depend on step 2, so their order among themselves can change.
 
@@ -54,8 +54,8 @@ queries, CHECK constraints and the migrations. The rest of the suite keeps runni
   - The fixture drops the database, so it refuses a name that doesn't end in `_test`. A mistyped
     `TEST_DATABASE_URL` can't wipe dev.
 - **Built by the real migrations.** `alembic upgrade head`, then `command.check`. The tests run against what
-  prod runs, and a model change without a migration stops every database test with the list of differences,
-  before any of them runs.
+  prod runs, and a model change without a migration stops the run with the list of differences, before any
+  test uses the database (`pytest.exit`, like the fixture's other guards).
 - **An outer transaction per test, commits become savepoints.** Sessions join it with
   `join_transaction_mode="create_savepoint"`, and it's rolled back after the test. Services and
   `SqlAlchemyUnitOfWork` run unchanged, nothing is committed, and nothing needs cleaning up.
@@ -69,14 +69,18 @@ queries, CHECK constraints and the migrations. The rest of the suite keeps runni
 
 - **Fixtures** (`api/tests/conftest.py`):
   - `migrated_database_url` (session scope): the `_test` name guard; `DROP DATABASE … WITH (FORCE)` and
-    `CREATE DATABASE` in autocommit; `alembic upgrade head`; `command.check`.
+    `CREATE DATABASE` in autocommit; `alembic upgrade head`; `command.check`, stopping the run on a mismatch.
   - `anyio_backend`, `sessionmaker` (the outer transaction), `uow`.
   - A clear stop with a hint when the `db` container isn't reachable.
 - **Running the tests:**
   - A `db` marker, registered in `api/pyproject.toml`. `-m "not db"` skips the database tests.
   - A `just test` recipe that starts the `db` container, then runs pytest.
-- **First database tests**, on code that already exists: `UsersRepository`, the email-lowercase CHECK
-  constraint, and a `UniqueViolation` inside the outer transaction.
+- **First database tests**, on code that already exists:
+  - `UsersRepository`, the email-lowercase CHECK constraint, and a `UniqueViolation` inside the outer
+    transaction;
+  - `RefreshTokenRepository`: `consume` returns a token once, `revoke_family` deletes only that family,
+    `delete_expired_for_user` keeps valid tokens and other users' tokens, and deleting a user cascades to their
+    tokens. Two `consume` calls racing on separate connections stay on the fakes.
 - **Docs:** `README.md` and `api/AGENTS.md` describe `just test`, `-m "not db"` and the `db` container.
 - Out of scope: a CI workflow that runs the tests.
 
@@ -84,7 +88,7 @@ queries, CHECK constraints and the migrations. The rest of the suite keeps runni
 
 - `just test` runs the database tests against a fresh, migrated `vce_test`, and leaves the dev database
   untouched.
-- A model change without a migration makes every database test fail with the list of differences.
+- A model change without a migration stops the run with one message listing the differences.
 - A database name that doesn't end in `_test` stops the run before anything is dropped. A stopped `db`
   container stops it with a hint, not a stack trace.
 - The existing tests behave exactly as before, and `-m "not db"` runs them without Docker.
@@ -94,6 +98,7 @@ queries, CHECK constraints and the migrations. The rest of the suite keeps runni
 Written first:
 
 - `api/tests/user/test_repository.py`
+- `api/tests/auth/test_repository.py` (characterization tests of existing code: they pass from the start)
 
 #### Release
 
