@@ -14,6 +14,8 @@ Decided so far:
 - **The catalogue is a list of CoinGecko ids in the code**, and the sync process keeps `coin` in line with
   it. The coin endpoints become read-only. See [Coin catalogue](#coin-catalogue).
 - **No backfill.** Prod will be recreated, and price history starts when the sync process first runs.
+- **Database tests** run against a `vce_test` database on the dev Postgres container, each test inside an
+  outer transaction that services' commits turn into savepoints. See [Database tests](#database-tests).
 
 The page `/home` (`web/src/app/(dashboard)/home/page.tsx`) is empty today. It should copy the left column of
 Coinbase's Home.
@@ -754,13 +756,16 @@ The test folders mirror the packages, as `tests/auth/` and `tests/user/` do toda
 
 ```
 tests/
-├── coins/       test_services.py (sync_coins), test_coingecko.py (get_markets), test_router.py
-├── wallet/      test_domain.py   (open, buy, sell, insufficient funds)
+├── conftest.py          + the database fixtures, which also check the models match the migrations
+├── coins/       test_services.py (sync_coins), test_coingecko.py (get_markets), test_router.py,
+│                test_repository.py (db: latest, series, add, upsert)
+├── wallet/      test_domain.py   (open, buy, sell, insufficient funds), test_repository.py (db, phase 2)
 ├── portfolio/   test_domain.py   (PortfolioHistory, Portfolio), test_services.py, test_router.py
-└── watchlist/   test_domain.py, test_services.py, test_router.py
+└── watchlist/   test_domain.py, test_services.py, test_router.py, test_repository.py (db)
 ```
 
 `tests/fakes.py` gets the fakes for the new repositories, and `FakeUnitOfWork` gets the matching attributes.
+`db` marks the tests that need Postgres (see [Database tests](#database-tests)).
 
 ## Computing the numbers
 
@@ -1171,9 +1176,14 @@ class CoinPriceRepository:
   incomplete coin, batches more than 250 ids, and raises on an error response.
 - `tests/coins/test_router.py`: `GET /coins` and `GET /coins/{id}` (404 for an unknown id), following the
   `fastapi-router` skill.
-- `latest` and `series` are SQL, so their tests need Postgres. The rest of the suite runs without a database,
-  so these are left for a later integration-test setup. Until then the fake implements `latest(…, at=…)` with
-  the same semantics.
+- `tests/coins/test_repository.py` (`db`, see [Database tests](#database-tests)):
+  - `latest` returns the newest price per coin, and with `at=` the newest at or before it;
+  - `latest` leaves out a coin without a price;
+  - `series` returns the last price per bucket;
+  - `add` skips a price already stored for the same coin and time;
+  - `upsert` inserts new coins and updates the catalogue fields of stored ones.
+
+  The service tests keep using the fakes, which implement `latest(…, at=…)` with the same semantics.
 
 ### The sync process
 
@@ -1307,6 +1317,146 @@ the `x-cg-demo-api-key` header.
   `DISTINCT ON (coin_id)` query written elsewhere would read the whole price history and get slower every
   month.
 
+## Database tests
+
+Decided. Repository SQL (`latest`, `series`, `ON CONFLICT` writes), CHECK constraints and the migrations need
+a real Postgres. The rest of the suite keeps running against fakes.
+
+### Where: `vce_test` on the dev Postgres container
+
+The tests use a database of their own, next to the dev one, on the same server: `TEST_DATABASE_URL`, by default
+`postgresql+asyncpg://postgres:postgres@localhost:5433/vce_test`.
+
+- **Created fresh on every run.** A session fixture connects to the `postgres` maintenance database and runs
+  `DROP DATABASE IF EXISTS vce_test WITH (FORCE)`, then `CREATE DATABASE vce_test`.
+  - Both need autocommit, because Postgres refuses them inside a transaction.
+  - `WITH (FORCE)` (Postgres 13+) closes connections left open, e.g. by a crashed run or a database GUI, which
+    would otherwise make the drop fail.
+- **Safety guard.** The fixture drops the database, so it refuses to run unless the database name ends in
+  `_test`. A mistyped `TEST_DATABASE_URL` can't wipe the dev database.
+- **The `db` container must be running.** If it isn't reachable, the fixture stops the run with a hint to
+  start it. `just test` starts it first:
+
+  ```
+  # Run the backend tests; starts the dev db container, which also hosts the test database.
+  test *args:
+      @docker compose {{dev_compose}} up -d db
+      @cd api && uv run pytest {{args}}
+  ```
+
+### Schema: the real migrations
+
+Right after creating the database, the session fixture runs `alembic upgrade head` against it. It uses
+`alembic_config()` from `vce/scripts/migrate.py` and points it at the test database with
+`config.set_main_option("sqlalchemy.url", …)`, which `migrations/env.py` already honours. The tests then
+exercise exactly what prod runs, including CHECK constraints and server defaults.
+
+**Right after migrating, the fixture checks that the models match the migrations**, with `command.check(config)`:
+the same check as `just checkmig`, which raises when they differ. That's part of the setup rather than a test
+of its own, because a mismatch makes the other database tests unreliable:
+
+- **A model with something the migrations lack** (a forgotten migration for a new column): every test that
+  touches it would fail with "column does not exist", and the real cause would be easy to miss among the
+  failures.
+- **Migrations with something the model lacks:** the tests would still pass, and the drift would go unnoticed.
+
+If the check raises, the session fixture fails, and every `db` test is reported as an error carrying the same
+message: the list of differences. Nothing runs against a drifted schema, and the cause is the first thing in
+the report. The tests that don't use the database still run, because they don't depend on it. A separate test
+for the check wouldn't help: pytest runs files in path order, so `tests/test_migrations.py` would come after
+`tests/coins/`, and even run first, one failing test wouldn't stop the others from running against the drift.
+
+### Isolation: an outer transaction, commits become savepoints
+
+Each test runs on one connection inside one outer transaction, which is rolled back at the end. Sessions join
+it with `join_transaction_mode="create_savepoint"`, so a service's `commit()` releases a savepoint and its
+`rollback()` returns to one. Services and `SqlAlchemyUnitOfWork` run unchanged.
+
+```python
+# tests/conftest.py (sketch)
+@pytest.fixture(scope="session")
+def migrated_database_url() -> str:
+    """A fresh vce_test database at the head migration, created once per run."""
+    url = make_url(os.getenv("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL))
+    if not url.database or not url.database.endswith("_test"):
+        pytest.exit(f"Refusing to recreate {url.database!r}: test database names must end in _test")
+    asyncio.run(recreate_database(url))  # DROP … WITH (FORCE) + CREATE, in autocommit
+    config = alembic_config()
+    config.set_main_option("sqlalchemy.url", url.render_as_string(hide_password=False))
+    command.upgrade(config, "head")
+    command.check(config)  # the models must match the migrations, or no db test runs
+    return url.render_as_string(hide_password=False)
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture
+async def sessionmaker(migrated_database_url: str) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Sessions that all work inside one outer transaction, rolled back after the test. A service's commit()
+    releases a savepoint, and its rollback() returns to it, so services run unchanged."""
+    start_orm_mappers()
+    engine = create_async_engine(migrated_database_url, poolclass=NullPool)
+    async with engine.connect() as connection:
+        outer = await connection.begin()
+        yield async_sessionmaker(
+            bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False
+        )
+        await outer.rollback()
+    await engine.dispose()
+
+
+@pytest.fixture
+def uow(sessionmaker: async_sessionmaker[AsyncSession]) -> SqlAlchemyUnitOfWork:
+    return SqlAlchemyUnitOfWork(sessionmaker)
+```
+
+- **Nothing is ever committed**, so there's nothing to clean up, and the tests are fast.
+- **The `UniqueViolation` path works too.** The unit of work's rollback returns to the savepoint, and the
+  outer transaction stays usable for the rest of the test.
+
+### Async: database tests are `async def`
+
+The outer transaction lives on one asyncpg connection, which only works in the event loop that created it.
+So the fixture, the test and the final rollback must share one loop. Today's style, a sync test calling
+`asyncio.run(...)`, starts a new loop per call and can't do that.
+
+The `anyio` pytest plugin is already installed (anyio 4.9.0, a FastAPI/httpx dependency), so this needs no new
+dependency. A database test module starts with:
+
+```python
+pytestmark = [pytest.mark.anyio, pytest.mark.db]
+
+
+async def test_latest_returns_the_newest_price_per_coin(uow: SqlAlchemyUnitOfWork): ...
+```
+
+The `anyio_backend` fixture above selects asyncio. The existing sync tests stay as they are.
+
+### Selecting them: the `db` marker
+
+`db` is registered in `[tool.pytest.ini_options]` in `pyproject.toml`. Database tests run by default (`just
+test`), and `uv run pytest -m "not db"` runs the rest without the container.
+
+### Limits, accepted for simplicity
+
+- **No real concurrency tests.** Every session in a test shares one connection and one transaction, so
+  `SELECT … FOR UPDATE` contention (two trades on one wallet, two tabs reordering one watchlist) can't happen.
+  Those cases stay covered by the fakes, as `FakeUnitOfWork`'s `concurrent_write` does today. If a real
+  locking test is ever needed, it gets its own fixture that commits for real and truncates afterwards.
+- **`now()` is frozen per test.** Postgres's `now()` is the transaction's start time, and the outer
+  transaction spans the whole test, so every `server_default=func.now()` in a test gets the same value. The
+  ledger still orders correctly by `(created_at, id)` with UUID v7 ids, but tests mustn't expect `created_at`
+  values to differ. The price code passes Python datetimes, so it's unaffected.
+- **One test run at a time.** A second run, e.g. the editor's test runner next to a terminal, would drop the
+  database under the first. If that ever bites: a database name per run, or not dropping an existing one.
+- **Services are tested, not scripts with their own engine.** `vce-sync`'s `run()` builds its engine from the
+  app settings and would bypass the test database, so the tests call `sync_coins` with the fixture's unit of
+  work.
+- **CI doesn't run them yet** (open decision 8).
+
 ## Tests
 
 - **Domain:** `PortfolioHistory` for an empty ledger, a grant only, a buy mid-range, a sell to zero, a range
@@ -1337,3 +1487,6 @@ the `x-cg-demo-api-key` header.
    to hourly once the table gets big. Downsampling must never remove a coin's newest sample, because that is
    its current price. Touching only rows older than 7 days guarantees it while the sync is running.
 7. **Sync job interval.** **Proposal:** 5 minutes, which matches the finest bucket.
+8. **CI test workflow.** Postponed to a later stage. Today CI only builds and pushes images, so neither the
+   tests nor the pre-commit checks run on push. When added, the workflow runs a `postgres:15` service
+   container on port 5433 and points `TEST_DATABASE_URL` at it. The fixtures stay the same.
