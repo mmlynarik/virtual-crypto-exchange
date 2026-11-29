@@ -1,0 +1,1157 @@
+# Analysis: Home screen (backend)
+
+Status: **design**. Nothing implemented.
+
+Decided so far:
+
+- **Package layout.** `wallet` (balances) and `portfolio` (valuation) are separate packages. See
+  [Domain packages](#domain-packages).
+- **Sign-up.** Separate `Wallet` and `Watchlist` classes. `auth`'s registration services create them next to
+  every new user, and `auth/domain.py` doesn't know about them. `User` stays credentials only. See
+  [Sign-up](#sign-up-every-user-starts-with-a-wallet-and-a-watchlist).
+- **Prices live in one table.** `coin` holds catalogue data only. Every price, including the current one, is
+  a row in `coin_price`, and the sync process only appends. See [Data model](#data-model).
+- **No backfill.** Prod will be recreated, and price history starts when the sync process first runs.
+
+The page `/home` (`web/src/app/(dashboard)/home/page.tsx`) is empty today. It should copy the left column of
+Coinbase's Home.
+
+## Scope
+
+In scope, from top to bottom:
+
+| # | Section | What it shows |
+| --- | --- | --- |
+| 1 | Balance header | Total portfolio value. Change over the last 24 h as an amount and a percent. |
+| 2 | Portfolio chart | Value over time. Ranges `1H` `24H` `1W` `1M` `1Y` `All`. |
+| 3 | Split rows | `Crypto` total and `Cash` total. |
+| 4 | Watchlist | Per coin: icon, name, symbol, price, small 24 h sparkline, 24 h change %, `Buy` button, star (remove), drag handle (reorder). |
+| 5 | Crypto section | Total change today. Per held coin: value in cash currency, quantity, change today as an amount and a percent. |
+| 6 | Cash section | Cash balance. |
+
+Out of scope: the right column (Buy / Sell / Convert, Send / Receive, Deposit / Withdraw), Options, Futures,
+Staking, and search. The `Buy` button in the watchlist only links to a future buy flow.
+
+## What already exists
+
+| Piece | Where | Usable for Home? |
+| --- | --- | --- |
+| `coin` table: catalogue data plus the current price, market cap, supplies, `last_updated` | [coins/orm.py](../vce/coins/orm.py) | Partly. The catalogue part stays. The market data moves out (see [Data model](#data-model)). No image, no history. Money columns are `Float`. |
+| CoinGecko client: `/coins/list`, `/coins/markets` | [coins/coingecko.py](../vce/coins/coingecko.py) | Yes. `/coins/markets` already returns `image`, and we drop it. |
+| `refresh_coins` service | [coins/services.py](../vce/coins/services.py) | Replaced by `refresh_prices`. **Nothing calls it** today, so stored prices never update. |
+| `CurrentUser` dependency | [auth/dependencies.py](../vce/auth/dependencies.py) | Yes. Every Home endpoint is per-user. |
+| `backendFetch` on the web side | `web/src/lib/backendApi.ts` | Yes. Server components can call the new endpoints. |
+
+Missing entirely: holdings, cash, transactions, price history, watchlist, and a scheduler.
+
+## The key gap: users own nothing yet
+
+Sections 1, 2, 3, 5 and 6 are views over a portfolio, and there is no portfolio. Before the Home screen can
+show anything real, the backend needs:
+
+1. **A way money enters.** In a virtual exchange the natural answer is a sign-up grant of virtual cash (e.g.
+   10,000 USD), given at sign-up. There are no existing users to give it to: prod will be recreated (see
+   [Sign-up](#sign-up-every-user-starts-with-a-wallet-and-a-watchlist)).
+2. **A way crypto enters.** That is a buy, which belongs to the right column. Without it the Crypto section is
+   always empty and the chart is a flat line at the grant amount.
+
+Only the Watchlist (section 4) depends on market data alone.
+
+## Proposed phases
+
+1. **Market data.** Split the coin table into catalogue (`coin`) and prices (`coin_price`), run the sync
+   process, and add the watchlist. The watchlist works end to end after this phase.
+2. **Ledger and balances.** Add the transaction ledger, balances and the sign-up grant, plus `GET /portfolio`
+   and `GET /portfolio/history`. The header, Cash section and chart now work. Crypto shows an empty state.
+3. **Market buy / sell.** Add one service and an endpoint, with the right-column UI or a dev-only call. The
+   Crypto section fills, and the chart starts to move.
+
+## Data model
+
+Prices live in **one** table. `coin` says what a coin is, and `coin_price` what it was worth and when. The
+current price is simply the newest `coin_price` row. There's no second copy of it on `coin`, so the two can
+never disagree.
+
+### Coin (changed): catalogue only
+
+| Field | Today | After |
+| --- | --- | --- |
+| `id`, `name`, `symbol` | ✓ | kept |
+| `image_url` | — | **added**, from `/coins/markets` |
+| `max_supply` | ✓ | kept: practically fixed, so it's catalogue data |
+| `current_price` | ✓ | **dropped**: the newest `coin_price.price` |
+| `last_updated` | ✓ | **dropped**: the newest `coin_price.ts` |
+| `market_cap`, `circulating_supply`, `total_supply` | ✓ | **dropped**: market data that Home doesn't use. Explore or a coin page can add them as `coin_price` columns when it needs them. |
+
+`coin` is written when a coin is added to the catalogue, and not by the sync process. With prod recreated, the
+migration just drops and adds columns: there is no data to move.
+
+### Prices (new): `coin_price`
+
+| Column | Type |
+| --- | --- |
+| `coin_id` | FK → `coin.id`, `ON DELETE CASCADE` |
+| `ts` | `timestamptz`: CoinGecko's `last_updated` for this price |
+| `price` | `Numeric(38, 18)` |
+
+The primary key is `(coin_id, ts)`. It's the index behind every read below.
+
+- **Written only by the sync process**, one row per coin per tick (see
+  [Background price sync](#background-price-sync)). Nothing ever updates a row in place.
+- **No backfill.** Prod will be recreated, so history starts when the sync process first runs. A coin added
+  later has history from the moment it was added. That's enough: a user's chart never starts before their
+  account, and the account is newer than the history.
+
+**Reads.** All of them go through `CoinPriceRepository`:
+
+| Read | Used by | Method |
+| --- | --- | --- |
+| The current price per coin | header, holdings, watchlist, a trade's execution price | `latest(coin_ids)` |
+| The price 24 h ago per coin | every 24 h change | `latest(coin_ids, at=now − 24h)` |
+| A bucketed series | chart, sparklines | `series(coin_ids, start, end, bucket)`: Postgres `date_bin` (Postgres 14+, we run 15), last price per bucket |
+
+`latest` looks each coin up separately, as a `LATERAL` subquery that reads one row from the primary key:
+
+```sql
+SELECT p.coin_id, p.ts, p.price
+FROM coin
+JOIN LATERAL (
+    SELECT coin_id, ts, price FROM coin_price
+    WHERE coin_price.coin_id = coin.id
+      AND coin_price.ts <= :at              -- only for "as of" reads
+    ORDER BY ts DESC
+    LIMIT 1
+) p ON true
+WHERE coin.id IN (:coin_ids);
+```
+
+**Never use `DISTINCT ON (coin_id)` to read the newest prices.** Postgres can't skip through the index to the
+next coin, so it reads the whole history, millions of rows a year. The `LATERAL` form costs one short index
+lookup per coin, however long the history grows. Because `latest` is the only place this query is written,
+the rule is easy to keep.
+
+| Range | Bucket | Points |
+| --- | --- | --- |
+| `1H` | 5 min | 12 |
+| `24H` | 15 min | 96 |
+| `1W` | 1 h | 168 |
+| `1M` | 6 h | ~120 |
+| `1Y` | 1 day | 365 |
+| `All` | 1 day | since the account was created |
+
+**Size.** One 5-minute sample per coin adds about 105k rows a year. For 50 coins that's about 5M rows a year,
+which is fine for Postgres with that primary key. Downsampling old 5-minute rows can wait (open decision 6).
+
+### Ledger (new): `ledger_entry`
+
+The ledger is the source of truth for balances and for portfolio history. The Transactions page in the nav
+needs it later anyway.
+
+| Column | Notes |
+| --- | --- |
+| `id` | UUID v7, like `user.id` |
+| `user_id` | FK → `wallet.user_id`, `ON DELETE CASCADE` |
+| `kind` | `grant`, `buy`, `sell` |
+| `coin_id` | FK → `coin.id`, `ON DELETE RESTRICT`. Null for `grant`. |
+| `coin_amount` | Signed `Numeric`. Null for `grant`. |
+| `cash_amount` | Signed `Numeric` |
+| `price` | `Numeric`. Execution price, null for `grant`. |
+| `created_at` | `timestamptz`, server default |
+
+### Balances (new, kept in sync with the ledger)
+
+The ledger alone would do, but reading Home would then mean summing the whole ledger. Keep materialized
+balances and update them in the **same unit of work** as the transaction row:
+
+- `wallet(user_id PK → user.id ON DELETE CASCADE, cash Numeric, CHECK cash >= 0)`
+- `holding(user_id → wallet.user_id ON DELETE CASCADE, coin_id → coin.id ON DELETE RESTRICT, amount Numeric,
+  CHECK amount > 0)`, with PK `(user_id, coin_id)`. Selling everything deletes the row, so `amount` is never
+  0.
+
+A trade locks the `wallet` row with `SELECT … FOR UPDATE`, the same pattern `link_github_with_password` uses.
+Concurrent trades of one user then serialize, and the `CHECK`s are the last line against overspending.
+
+A `Wallet` class owns the rules (see [Domain packages](#domain-packages)).
+
+### Watchlist (new): `watchlist` and `watchlist_item`
+
+`watchlist(user_id PK → user.id ON DELETE CASCADE, created_at)` is one row per user, the parent of the items.
+
+`watchlist_item`:
+
+| Column | Notes |
+| --- | --- |
+| `user_id` | FK → `watchlist.user_id`, `ON DELETE CASCADE` |
+| `coin_id` | FK → `coin.id`, `ON DELETE CASCADE` |
+| `position` | int, for drag reorder. No unique constraint: a reorder renumbers several rows in one flush. |
+| `created_at` | |
+
+The primary key is `(user_id, coin_id)`.
+
+The parent row has no data of its own. It exists so that `Watchlist` is mapped like `Wallet`: SQLAlchemy
+stores added, removed and reordered items through the relationship, and the repository needs no
+change-tracking of its own. It is also the row that add, remove and reorder lock, so two browser tabs editing
+the same watchlist serialize.
+
+## Domain packages
+
+The existing packages follow two shapes, and the new ones reuse them:
+
+| Shape | Example | Has | Doesn't have |
+| --- | --- | --- | --- |
+| **Entity package** | `user` | `domain`, `orm`, `repository`, `exceptions` | routes, services, schemas |
+| **Full package** | `auth` | use cases (`services`, `router`, `schemas`) on another package's entity (`User`), **and** an entity of its own (`RefreshToken`: `domain`, `orm`, `repository`) | — |
+
+`user` owns the account and its invariants. `auth` drives use cases on it and keeps its own `refresh_token`
+table. The money side splits the same way: `wallet` owns balances and their invariants, and `portfolio`
+values them. `portfolio` is the one new shape: use cases with **no** table of its own, because a valuation is
+calculated, never stored.
+
+```
+vce/
+├── coins/                 catalogue + prices
+│   ├── domain.py          Coin (catalogue only: + image_url, − market data)
+│   │                      CoinPrice(coin_id, ts, price)
+│   ├── orm.py             coin (− market columns), coin_price
+│   ├── repository.py      CoinRepository, CoinPriceRepository (add, latest, series)
+│   ├── coingecko.py       get_coins_data (catalogue), + get_prices
+│   ├── services.py        refresh_coins → refresh_prices (appends samples)
+│   ├── exceptions.py
+│   ├── schemas.py         CoinResponse (catalogue only)
+│   └── router.py          existing catalogue routes (to be locked down)
+│
+├── wallet/                entity package, like user: no router
+│   ├── domain.py          Wallet(user_id, cash, holdings), Holding(coin_id, amount),
+│   │                      LedgerEntry(id, user_id, kind, coin_id, coin_amount, cash_amount, price, created_at),
+│   │                      LedgerEntryKind (grant | buy | sell)
+│   ├── orm.py             wallet, holding, ledger_entry
+│   ├── repository.py      WalletRepository, LedgerRepository
+│   └── exceptions.py      InsufficientCash, InsufficientCoins
+│
+├── portfolio/             use cases only, no tables (unlike auth, which has refresh_token)
+│   ├── domain.py          ChartRange (1H … ALL: period + bucket), Change(amount, percent),
+│   │                      Portfolio (wallet × current prices), PortfolioHistory (ledger × price series)
+│   ├── schemas.py         PortfolioResponse, HoldingValue, PortfolioHistoryResponse, ValuePoint
+│   ├── services.py        get_portfolio, get_portfolio_history
+│   └── router.py          prefix /portfolio
+│
+├── watchlist/             full package, like auth: its own table and its own routes
+│   ├── domain.py          Watchlist(user_id, items): add, remove, reorder
+│   │                      WatchlistItem(coin_id, position, created_at)
+│   ├── orm.py             watchlist, watchlist_item
+│   ├── repository.py      WatchlistRepository
+│   ├── exceptions.py      WatchlistOrderMismatch
+│   ├── schemas.py         WatchlistEntry (coin, price, change, sparkline), WatchlistOrder
+│   ├── services.py        get_watchlist, add_coin, remove_coin, reorder
+│   └── router.py          prefix /watchlist
+│
+├── scripts/sync.py        vce-sync: loop that calls coins.services.refresh_prices
+├── orm.py                 + mappers for CoinPrice, Wallet, Holding, LedgerEntry, Watchlist, WatchlistItem
+└── uow.py                 + coin_prices, wallets, ledger, watchlists repositories
+```
+
+Phase 3 adds a use-case package `trade/` (`services.buy` / `services.sell`, `router` with prefix `/trades`).
+It is to `wallet` what `auth` is to `user`. `Wallet.buy` / `Wallet.sell` already hold the rules, so `trade`
+only orchestrates: lock the wallet, read the price, apply the trade, write the ledger entry, commit.
+
+### Where the behaviour lives
+
+Following the "fat models" guideline in `AGENTS.md`:
+
+- **`Wallet`** is the aggregate root for money, and **`Watchlist`** for the watched coins. Both are spelled
+  out in [Domain classes](#domain-classes).
+- **`PortfolioHistory`** and **`Portfolio`** are pure: they take the ledger, holdings and prices as arguments
+  and do no I/O. They hold most of the arithmetic and are tested without fakes. Since `Coin` carries no
+  price, the services pass prices next to the coins, e.g.
+  `Portfolio(wallet, prices_now: dict[str, CoinPrice], prices_24h_ago: dict[str, CoinPrice])`.
+- **`ChartRange`** is a `StrEnum` whose members know their `period` and `bucket`. The router takes it as a
+  query parameter, so FastAPI answers 422 for an unknown range.
+
+### Domain classes
+
+These are plain classes mapped imperatively, like `User`, `RefreshToken` and `Coin`, not pydantic
+dataclasses: SQLAlchemy has to instrument their attributes. Children (`Holding`, `WatchlistItem`) don't carry
+`user_id`. The relationship fills it in on flush, so the domain never has to keep it in sync.
+
+#### `wallet/domain.py`
+
+```python
+import uuid
+from datetime import datetime
+from decimal import ROUND_DOWN, Decimal
+from enum import StrEnum
+from typing import Self
+from uuid import UUID
+
+from vce.settings import CASH_DECIMALS, COIN_DECIMALS
+from vce.wallet.exceptions import InsufficientCash, InsufficientCoins
+
+CASH_QUANTUM = Decimal(1).scaleb(-CASH_DECIMALS)  # 0.01
+COIN_QUANTUM = Decimal(1).scaleb(-COIN_DECIMALS)  # 0.000000000000000001
+
+
+class LedgerEntryKind(StrEnum):
+    GRANT = "grant"
+    BUY = "buy"
+    SELL = "sell"
+
+
+class LedgerEntry:
+    """One change to a wallet, never edited or deleted. Amounts are signed from the wallet's side: what it
+    received is positive, what it gave is negative. A grant has no coin, so coin_id, coin_amount and price are
+    None."""
+
+    def __init__(
+        self,
+        id: UUID,
+        user_id: UUID,
+        kind: LedgerEntryKind,
+        cash_amount: Decimal,
+        coin_id: str | None = None,
+        coin_amount: Decimal | None = None,
+        price: Decimal | None = None,
+        created_at: datetime | None = None,
+    ):
+        self.id = id
+        self.user_id = user_id
+        self.kind = kind
+        self.cash_amount = cash_amount
+        self.coin_id = coin_id
+        self.coin_amount = coin_amount
+        self.price = price
+        self.created_at = created_at
+
+    def __repr__(self) -> str:
+        return (
+            f"LedgerEntry(kind={self.kind!r}, cash_amount={self.cash_amount!r}, coin_id={self.coin_id!r}, "
+            f"coin_amount={self.coin_amount!r})"
+        )
+
+
+class Holding:
+    """How much of one coin a wallet has. Always more than 0: selling everything removes the holding."""
+
+    def __init__(self, coin_id: str, amount: Decimal):
+        self.coin_id = coin_id
+        self.amount = amount
+
+    def __repr__(self) -> str:
+        return f"Holding(coin_id={self.coin_id!r}, amount={self.amount!r})"
+
+
+class Wallet:
+    """A user's cash and coins, and the only place they change. Every change returns the LedgerEntry recording
+    it, which the caller stores in the same unit of work. The wallet doesn't hold its ledger: loading it would
+    load the user's whole history."""
+
+    def __init__(self, user_id: UUID, cash: Decimal, holdings: dict[str, Holding] | None = None):
+        self.user_id = user_id
+        self.cash = cash
+        self.holdings = holdings if holdings is not None else {}
+
+    @classmethod
+    def open(cls, user_id: UUID, grant: Decimal) -> tuple[Self, LedgerEntry]:
+        """A new wallet holding the sign-up grant, and the entry that records the grant."""
+        cls._check_cash(grant)
+        wallet = cls(user_id=user_id, cash=grant)
+        return wallet, wallet._record(LedgerEntryKind.GRANT, cash_amount=grant)
+
+    def coin_amount(self, coin_id: str) -> Decimal:
+        holding = self.holdings.get(coin_id)
+        return holding.amount if holding else Decimal(0)
+
+    def buy(self, coin_id: str, cash: Decimal, price: Decimal) -> LedgerEntry:
+        """Spend `cash` on the coin at `price`. The coin amount is rounded down, so the wallet never gets more
+        than it paid for. Raises InsufficientCash."""
+        self._check_cash(cash)
+        self._check_positive(price)
+        if cash > self.cash:
+            raise InsufficientCash
+        coin_amount = (cash / price).quantize(COIN_QUANTUM, ROUND_DOWN)
+        self.cash -= cash
+        if coin_id in self.holdings:
+            self.holdings[coin_id].amount += coin_amount
+        else:
+            self.holdings[coin_id] = Holding(coin_id, coin_amount)
+        return self._record(
+            LedgerEntryKind.BUY, cash_amount=-cash, coin_id=coin_id, coin_amount=coin_amount, price=price
+        )
+
+    def sell(self, coin_id: str, coin_amount: Decimal, price: Decimal) -> LedgerEntry:
+        """Sell `coin_amount` of the coin at `price`. The cash received is rounded down to cents. Raises
+        InsufficientCoins."""
+        self._check_positive(coin_amount)
+        self._check_positive(price)
+        if coin_amount > self.coin_amount(coin_id):
+            raise InsufficientCoins
+        cash = (coin_amount * price).quantize(CASH_QUANTUM, ROUND_DOWN)
+        holding = self.holdings[coin_id]
+        holding.amount -= coin_amount
+        if holding.amount == 0:
+            del self.holdings[coin_id]  # delete-orphan cascade deletes the row
+        self.cash += cash
+        return self._record(
+            LedgerEntryKind.SELL, cash_amount=cash, coin_id=coin_id, coin_amount=-coin_amount, price=price
+        )
+
+    def _record(self, kind: LedgerEntryKind, **amounts) -> LedgerEntry:
+        return LedgerEntry(id=uuid.uuid7(), user_id=self.user_id, kind=kind, **amounts)
+
+    @staticmethod
+    def _check_positive(value: Decimal) -> None:
+        if value <= 0:
+            raise ValueError(f"Expected a positive amount, got {value}")
+
+    @classmethod
+    def _check_cash(cls, cash: Decimal) -> None:
+        """Cash is positive and in whole cents."""
+        cls._check_positive(cash)
+        if cash != cash.quantize(CASH_QUANTUM):
+            raise ValueError(f"Cash has more than {CASH_DECIMALS} decimals: {cash}")
+
+    def __repr__(self) -> str:
+        return f"Wallet(user_id={self.user_id!r}, cash={self.cash!r}, holdings={list(self.holdings.values())!r})"
+```
+
+`wallet/exceptions.py`:
+
+```python
+class InsufficientCash(Exception):
+    """A buy costs more cash than the wallet has."""
+
+
+class InsufficientCoins(Exception):
+    """A sell is for more of a coin than the wallet holds, or a coin it doesn't hold."""
+```
+
+Design choices:
+
+- **`buy` takes the cash to spend, `sell` the coin amount.** That's how Coinbase's buy and sell forms ask:
+  "spend 100 USD on BTC" and "sell 0.01 BTC". A buy by coin amount or a sell by cash can be added later as
+  further methods.
+- **Rounding always favours the exchange.** The coins a buy gets and the cash a sell gets are both rounded
+  down, so a run of trades can never create money.
+- **Bad amounts are `ValueError`, not domain exceptions.** The request schemas already reject a zero, negative
+  or over-precise amount with 422. Reaching the domain with one is a bug, which should surface as a 500, the
+  way the router skill treats unexpected errors.
+- **The ledger entry is returned, not stored by the wallet.** The trade service stores it in the same unit of
+  work. Forgetting to store it would make the balances and the ledger disagree, so the service tests check
+  that every trade wrote one entry. The alternative is a `write_only` relationship `wallet.ledger`, which
+  appends without loading. That ties the domain to an SQLAlchemy collection API, and plain unit tests would
+  need a stand-in for it.
+- **Constants in `settings.py`:** `CASH_DECIMALS = 2` and `COIN_DECIMALS = 18`, next to `SIGNUP_GRANT`. The
+  ORM uses the same constants for `Numeric(20, CASH_DECIMALS)` and `Numeric(38, COIN_DECIMALS)`.
+
+#### `watchlist/domain.py`
+
+```python
+from collections.abc import Iterable
+from datetime import datetime
+from typing import Self
+from uuid import UUID
+
+from vce.watchlist.exceptions import WatchlistOrderMismatch
+
+
+class WatchlistItem:
+    def __init__(self, coin_id: str, position: int, created_at: datetime | None = None):
+        self.coin_id = coin_id
+        self.position = position
+        self.created_at = created_at
+
+    def __repr__(self) -> str:
+        return f"WatchlistItem(coin_id={self.coin_id!r}, position={self.position!r})"
+
+
+class Watchlist:
+    """A user's watched coins in display order. Each coin appears once, and positions are always 0..n-1 in
+    list order."""
+
+    def __init__(self, user_id: UUID, items: list[WatchlistItem] | None = None):
+        self.user_id = user_id
+        self.items = items if items is not None else []
+
+    @classmethod
+    def default(cls, user_id: UUID, coin_ids: Iterable[str]) -> Self:
+        """The watchlist a new user starts with."""
+        watchlist = cls(user_id)
+        for coin_id in coin_ids:
+            watchlist.add(coin_id)
+        return watchlist
+
+    @property
+    def coin_ids(self) -> list[str]:
+        return [item.coin_id for item in self.items]
+
+    def __contains__(self, coin_id: str) -> bool:
+        return coin_id in self.coin_ids
+
+    def add(self, coin_id: str) -> None:
+        """Watch the coin, at the end. A coin already watched keeps its place."""
+        if coin_id not in self:
+            self.items.append(WatchlistItem(coin_id, position=len(self.items)))
+
+    def remove(self, coin_id: str) -> None:
+        """Stop watching the coin, if it's watched. The coins after it move up one place."""
+        self.items = [item for item in self.items if item.coin_id != coin_id]  # delete-orphan deletes the row
+        self._renumber()
+
+    def reorder(self, coin_ids: list[str]) -> None:
+        """Put the coins in this order. Raises WatchlistOrderMismatch unless coin_ids lists exactly the watched
+        coins, each once: a client working from a stale list must reload rather than silently add or drop
+        coins."""
+        if sorted(coin_ids) != sorted(self.coin_ids):
+            raise WatchlistOrderMismatch
+        by_coin_id = {item.coin_id: item for item in self.items}
+        self.items = [by_coin_id[coin_id] for coin_id in coin_ids]
+        self._renumber()
+
+    def _renumber(self) -> None:
+        for position, item in enumerate(self.items):
+            item.position = position
+
+    def __repr__(self) -> str:
+        return f"Watchlist(user_id={self.user_id!r}, coin_ids={self.coin_ids!r})"
+```
+
+`watchlist/exceptions.py`:
+
+```python
+class WatchlistOrderMismatch(Exception):
+    """A reorder didn't list exactly the watched coins: one is missing, extra or repeated."""
+```
+
+Design choices:
+
+- **`add` and `remove` are idempotent and raise nothing.** That matches `PUT` / `DELETE /watchlist/{coin_id}`
+  (204 either way). Whether the coin exists in the catalogue is the service's check (404), because the domain
+  doesn't see the catalogue.
+- **Positions are rewritten by the domain**, not by SQLAlchemy's `ordering_list`. The rule then holds, and is
+  tested, without a database.
+- **`sorted(...) != sorted(...)`** compares the two lists as multisets, so it catches a missing coin, an
+  extra coin and a duplicate in one check.
+
+#### Mapping (`vce/orm.py`)
+
+```python
+mapper_registry.map_imperatively(
+    Wallet,
+    wallet_table,
+    properties={
+        "holdings": relationship(
+            Holding,
+            collection_class=attribute_keyed_dict("coin_id"),
+            cascade="all, delete-orphan",
+            lazy="raise",
+        ),
+    },
+)
+mapper_registry.map_imperatively(Holding, holding_table)
+mapper_registry.map_imperatively(LedgerEntry, ledger_entry_table)
+mapper_registry.map_imperatively(
+    Watchlist,
+    watchlist_table,
+    properties={
+        "items": relationship(
+            WatchlistItem,
+            order_by=watchlist_item_table.c.position,
+            cascade="all, delete-orphan",
+            lazy="raise",
+        ),
+    },
+)
+mapper_registry.map_imperatively(WatchlistItem, watchlist_item_table)
+```
+
+- `lazy="raise"`, as on `User.refresh_tokens`: the repositories load the children explicitly with
+  `selectinload`. `WalletRepository.lock(user_id)` and `WatchlistRepository.lock(user_id)` run
+  `SELECT … FOR UPDATE` on the parent row and then load the children.
+- `LedgerEntry` has no relationship. `LedgerRepository` adds entries and lists them for the portfolio
+  history, so there's never a reason to load them through a wallet.
+
+#### Tables (`wallet/orm.py`)
+
+```python
+from sqlalchemy import (
+    UUID,
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Numeric,
+    PrimaryKeyConstraint,
+    String,
+    Table,
+    func,
+)
+
+from vce.db import metadata
+from vce.settings import CASH_DECIMALS, CASH_PRECISION, COIN_DECIMALS, COIN_PRECISION
+
+wallet_table = Table(
+    "wallet",
+    metadata,
+    Column("user_id", UUID(as_uuid=True), ForeignKey("user.id", ondelete="CASCADE"), primary_key=True),
+    Column("cash", Numeric(CASH_PRECISION, CASH_DECIMALS), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint("cash >= 0", name="ck_wallet_cash_not_negative"),
+)
+
+holding_table = Table(
+    "holding",
+    metadata,
+    Column("user_id", UUID(as_uuid=True), ForeignKey("wallet.user_id", ondelete="CASCADE"), nullable=False),
+    Column("coin_id", String(256), ForeignKey("coin.id", ondelete="RESTRICT"), nullable=False),
+    Column("amount", Numeric(COIN_PRECISION, COIN_DECIMALS), nullable=False),
+    PrimaryKeyConstraint("user_id", "coin_id", name="pk_holding"),
+    CheckConstraint("amount > 0", name="ck_holding_amount_positive"),
+)
+
+ledger_entry_table = Table(
+    "ledger_entry",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("user_id", UUID(as_uuid=True), ForeignKey("wallet.user_id", ondelete="CASCADE"), nullable=False),
+    Column("kind", String(16), nullable=False),
+    Column("cash_amount", Numeric(CASH_PRECISION, CASH_DECIMALS), nullable=False),
+    Column("coin_id", String(256), ForeignKey("coin.id", ondelete="RESTRICT")),
+    Column("coin_amount", Numeric(COIN_PRECISION, COIN_DECIMALS)),
+    Column("price", Numeric(COIN_PRECISION, COIN_DECIMALS)),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint(
+        "(kind = 'grant' AND cash_amount > 0"
+        " AND coin_id IS NULL AND coin_amount IS NULL AND price IS NULL)"
+        " OR (kind = 'buy' AND cash_amount < 0"
+        " AND coin_id IS NOT NULL AND coin_amount > 0 AND price > 0)"
+        " OR (kind = 'sell' AND cash_amount >= 0"
+        " AND coin_id IS NOT NULL AND coin_amount < 0 AND price > 0)",
+        name="ck_ledger_entry_kind_shape",
+    ),
+    Index("ix_ledger_entry_user_id_created_at", "user_id", "created_at"),
+)
+```
+
+Settings: `CASH_PRECISION = 20`, `CASH_DECIMALS = 2`, `COIN_PRECISION = 38`, `COIN_DECIMALS = 18`.
+
+- **Foreign keys point at `wallet`, not `user`.** A holding or a ledger entry can't exist without a wallet.
+  Deleting a user cascades: user → wallet → holdings and ledger entries.
+- **`coin_id` is `RESTRICT`.** A coin someone holds or once traded can't be deleted out from under the
+  ledger.
+- **The CHECKs repeat the domain rules** as a last line of defence: no negative cash, no zero holdings, and
+  one CHECK for the shape of each entry kind (a grant has no coin, a buy pays cash for coins, a sell does the
+  reverse).
+- **A sell allows `cash_amount = 0`.** Selling a tiny amount (worth under half a cent) rounds the proceeds
+  down to 0.00. Either allow that, as here, or have the request schema set a minimum sell value.
+- **`kind` is a `String` plus the CHECK, not a Postgres `ENUM`.** Adding a kind later (e.g. `fee`) is then a
+  constraint change in a migration, instead of an `ALTER TYPE`.
+- **`(user_id, created_at)` index:** the portfolio history replays one user's entries in time order. Entries
+  written in one transaction share `created_at` (`now()` is the transaction's start time), so the replay
+  orders by `(created_at, id)`. UUID v7 ids sort by creation time.
+
+### Dependency direction
+
+```
+user ◀── wallet ◀── portfolio
+            │            │
+coins ◀─────┴────────────┘
+  ▲
+  └──── watchlist
+
+auth ──▶ wallet, watchlist   (sign-up opens the wallet and the default watchlist)
+```
+
+- `coins` and `user` import no other domain.
+- `wallet` and `watchlist` know `user` and `coins` only through foreign keys (ids), never through imports of
+  their classes.
+- `portfolio` reads through the unit of work's repositories (`wallets`, `ledger`, `coins`, `coin_prices`) and
+  owns no repository of its own, the way `auth` reads `uow.users`.
+- `auth` is the only package that creates users, so it is the one that also creates their wallet and
+  watchlist (next section).
+
+### Sign-up: every user starts with a wallet and a watchlist
+
+Decided: separate classes (option A), and the domains stay apart.
+
+- `User` stays credentials only.
+- `auth/domain.py` doesn't import `wallet` or `watchlist`.
+- Only the auth **services** use them, the same way `auth/services.py` already uses `User.from_password` and
+  `User.from_github`.
+
+**The rule:** a user never exists without a wallet (holding the sign-up grant) and a watchlist. Nothing in the
+database can enforce "every user has a wallet row", so one service helper must.
+
+**Each domain builds its own starting state.** These are plain constructors, with no I/O and no knowledge of
+`auth`:
+
+- `Wallet.open(user_id, grant) -> tuple[Wallet, LedgerEntry]` in [wallet/domain.py](../vce/wallet/domain.py)
+- `Watchlist.default(user_id, coin_ids) -> Watchlist` in [watchlist/domain.py](../vce/watchlist/domain.py)
+
+**The auth services put them together** ([auth/services.py](../vce/auth/services.py)):
+
+```python
+async def _add_new_account(user: User, uow: AbstractUnitOfWork) -> None:
+    """The one place a new user is added, with what every user starts with. Runs inside the caller's unit of
+    work, so the caller's commit stores all of it or nothing."""
+    await uow.users.add(user)
+    wallet, grant = Wallet.open(user.id, SIGNUP_GRANT)
+    await uow.wallets.add(wallet)
+    await uow.ledger.add(grant)
+    coin_ids = await uow.coins.existing_ids(DEFAULT_WATCHLIST_COIN_IDS)
+    await uow.watchlists.add(Watchlist.default(user.id, coin_ids))
+```
+
+- Users are created in two places: `register_with_password` (password sign-up), and `_register_github_user`,
+  which `login_with_github` calls on a first GitHub login. Both call `_add_new_account` instead of
+  `uow.users.add`. The commit stays where it is today.
+- `existing_ids` filters the default coins to those in the catalogue, because the watchlist rows have a
+  foreign key to `coin`.
+- If the commit hits the email or GitHub id unique constraint, the whole account rolls back. That leaves no
+  orphan wallet.
+
+**Why not a `wallet` or `watchlist` service?** A service opens its own `async with uow:` block, and blocks
+must not nest (see `vce/uow.py`). The new user's wallet has to be stored in the same transaction as the user,
+so `auth` calls the domain constructors and the repositories inside its own block.
+
+**Settings** ([settings.py](../vce/settings.py)): `SIGNUP_GRANT = Decimal("10000")` and
+`DEFAULT_WATCHLIST_COIN_IDS = ("bitcoin", "ethereum")`.
+
+**No data migrations for existing users.** Every user signs up after the deploy, so `_add_new_account` gives
+each one a wallet and a watchlist. The migrations only change the schema. This holds on two conditions:
+
+- **Prod is recreated before, or with, the phase 2 deploy.** Phase 2 reaching a prod database that still has
+  old users would leave them without a wallet, and `/portfolio` would fail for them.
+- **The dev database is reset once**, by deleting the `dev_db` Docker volume and signing up again. Its
+  current users have neither a wallet nor a watchlist.
+
+**By phase:** in phase 1, `_add_new_account` adds only the user and the watchlist. Phase 2 adds the wallet
+and the grant.
+
+**Tests** (in `tests/auth/`): password sign-up and GitHub sign-up each create the wallet, the grant entry and
+the default watchlist. A default coin missing from the catalogue is skipped. A sign-up that fails the unique
+constraint leaves nothing behind.
+
+### Naming
+
+- **`ledger_entry`, not `transaction`.** "Transaction" already means the database transaction everywhere in
+  `uow.py` and the services. The Transactions page in the nav reads ledger entries, and the API can still call
+  them transactions.
+- **`coin_amount` and `cash_amount`, not `quantity` / `value`.** They're signed deltas, the same in every
+  entry. A buy is `coin_amount > 0, cash_amount < 0`.
+- **Money types.** One `Numeric(38, 18)` for coin amounts, which fits ETH's 18 decimals, and for prices. Cash
+  uses `Numeric(20, 2)`. Put both as constants in `settings.py`, next to `EMAIL_MAX_LENGTH`.
+
+### Tests
+
+The test folders mirror the packages, as `tests/auth/` and `tests/user/` do today:
+
+```
+tests/
+├── coins/       test_services.py (refresh_prices appends samples, skips unchanged ones)
+├── wallet/      test_domain.py   (open, buy, sell, insufficient funds)
+├── portfolio/   test_domain.py   (PortfolioHistory, Portfolio), test_services.py, test_router.py
+└── watchlist/   test_domain.py, test_services.py, test_router.py
+```
+
+`tests/fakes.py` gets the fakes for the new repositories, and `FakeUnitOfWork` gets the matching attributes.
+
+## Computing the numbers
+
+### Portfolio value over time (chart)
+
+```
+value(t) = cash(t) + Σ_coin  amount_coin(t) × price_coin(t)
+```
+
+- `cash(t)` and `amount_coin(t)` are **step functions** that change only at the user's transactions. Replay
+  the user's ledger (small) in time order.
+- `price_coin(t)` comes from `CoinPriceRepository.series`, bucketed for the range.
+- Merge the two on the bucket grid. The **last point** uses `latest()`, the same prices as the header, so
+  the chart ends exactly at the header value.
+- The chart starts no earlier than the account's `created_at`. Before that, the user had nothing.
+
+This belongs in a domain class, e.g. `PortfolioHistory(transactions, prices).values(buckets)`. It is pure, so
+it can be unit-tested without a database.
+
+### One source for every 24 h change
+
+Every "24 h" number on the page compares two reads of `coin_price`: `latest(ids)` and
+`latest(ids, at=now − 24h)`. CoinGecko's own `price_change_24h` is not stored. If it were, the watchlist and
+the Crypto section would measure the change over CoinGecko's window, while the header and the chart used
+ours, and the numbers could disagree.
+
+| Number | Formula |
+| --- | --- |
+| Watchlist, per coin % | `price_now / price_24h_ago − 1` |
+| Crypto section, per coin | `amount_now × (price_now − price_24h_ago)`, and its % as for the watchlist |
+| Crypto section total | the sum of the per-coin amounts |
+| Header | `value(now) − value(now − 24h)` from the chart's series |
+
+**Header.** The system is **closed**: the only inflow is the grant, and a buy or sell only moves value
+between cash and crypto. So the difference is real profit and loss (fees aside) and needs no flow adjustment.
+If the account is younger than 24 h, the start is the first point after the grant.
+
+**No sample 24 h old.** That's the case on the first day after the recreated deploy, and for a coin added less
+than 24 h ago. The change is then `null` and the UI shows "—". Measuring from the oldest sample instead would
+label a shorter change as "24 h".
+
+After a trade within the last 24 h, the Crypto section total can differ from the header (see open decision
+3).
+
+## Endpoints
+
+All of these need `CurrentUser` and follow the `fastapi-router` skill: thin routes, one service call, a
+prefix per router.
+
+| Method | Path | Returns |
+| --- | --- | --- |
+| `GET` | `/portfolio` | Header, split rows, Crypto and Cash sections in one response (see below) |
+| `GET` | `/portfolio/history?range=1H\|24H\|1W\|1M\|1Y\|ALL` | `{ range, points: [{ t, value }] }`. Unknown range → 422 (enum). |
+| `GET` | `/watchlist` | `[{ coin, price, price_at, change_24h_percent, sparkline: [price…] }]` in `position` order. The sparkline is 24 h at 1 h buckets from `coin_price`. `price` and `price_at` are `null` for a coin with no sample yet, and `change_24h_percent` is `null` without a sample 24 h old. |
+| `PUT` | `/watchlist/{coin_id}` | 204. Idempotent add at the end. Unknown coin → 404. |
+| `DELETE` | `/watchlist/{coin_id}` | 204. Idempotent. |
+| `PUT` | `/watchlist` | 204. Body is the ordered list of `coin_id`. Must be the same set as stored, otherwise 409. |
+
+`GET /portfolio` response:
+
+```json
+{
+  "currency": "usd",
+  "prices_at": "2026-11-28T10:05:00Z",
+  "total": "10234.12",
+  "change_24h": { "amount": "234.12", "percent": "2.34" },
+  "cash": "4000.00",
+  "crypto": {
+    "total": "6234.12",
+    "change_24h": { "amount": "...", "percent": "..." },
+    "holdings": [
+      {
+        "coin": { "id": "bitcoin", "name": "Bitcoin", "symbol": "btc", "image_url": "..." },
+        "amount": "0.05",
+        "price": "...",
+        "value": "...",
+        "change_24h": { "amount": "...", "percent": "..." }
+      }
+    ]
+  }
+}
+```
+
+**Why one `/portfolio` call, but history separate:** the header, split and sections come from the same balances
+and prices, so one query set builds them all. History is heavier and is re-requested every time the user
+switches range.
+
+**`prices_at`:** the oldest `ts` among the prices used, so the UI can flag stale prices (see
+[Prerequisites and risks](#prerequisites-and-risks)).
+
+**Decimals:** Pydantic serializes `Decimal` as a JSON **string**. The web side parses it and formats it for
+display. It must not do arithmetic on JS floats.
+
+**Web impact:** a range switch happens in the browser. The browser only talks to `web`, and the tokens are
+httpOnly. So `web` needs a route handler or server action that proxies `/portfolio/history` through
+`backendFetch`.
+
+## Background price sync
+
+Today nothing refreshes prices. The Home screen needs a periodic job that runs every 1 to 5 minutes:
+
+1. Read the coin ids.
+2. Make one `/coins/markets` call (`per_page` up to 250, so one call covers the catalogue).
+3. Insert one `coin_price` row per coin.
+
+**The sync only appends.** It never updates `coin` and never updates a `coin_price` row.
+
+- **The sample's `ts` is CoinGecko's `last_updated`, not our clock.** The insert is
+  `ON CONFLICT (coin_id, ts) DO NOTHING`, so a coin CoinGecko hasn't updated since the last tick adds no row.
+  Stamping it with our clock would store a stale price as if it were fresh. The chart carries the last price
+  forward over the gaps.
+- **Out-of-order runs are harmless, with no extra code.** A slow or duplicate run can only insert a sample
+  older than the newest one, and `latest()` never picks it. A single table holding both "current" and
+  "history" needs no guard against an old price overwriting a new one.
+- **History is never updated in place.** Only the downsampling job (open decision 6) rewrites it, replacing
+  old 5-minute rows with hourly ones.
+
+### Changes to the `coins` package
+
+Phase 1 splits `coins` into catalogue and prices. `refresh_coins` becomes `refresh_prices`, because it no
+longer touches the coins themselves. It keeps its shape: two short transactions, with CoinGecko called
+between them.
+
+**Domain** (`coins/domain.py`):
+
+```python
+class Coin:
+    """A coin in the catalogue: what it is, never what it's worth. Prices are CoinPrice rows."""
+
+    def __init__(self, id: str, name: str, symbol: str, image_url: str | None, max_supply: Decimal | None):
+        self.id = id
+        self.name = name
+        self.symbol = symbol
+        self.image_url = image_url
+        self.max_supply = max_supply
+
+
+class CoinPrice:
+    """A coin's price as of ts, which is CoinGecko's last_updated. The newest one is the current price."""
+
+    def __init__(self, coin_id: str, ts: datetime, price: Decimal):
+        self.coin_id = coin_id
+        self.ts = ts
+        self.price = price
+```
+
+**CoinGecko adapter** (`coins/coingecko.py`): both functions read `/coins/markets`.
+
+- `get_coins_data(coin_client, ids) -> list[Coin]` stays, returning catalogue fields only (+ `image`). It's
+  used when a coin is added.
+- `get_prices(coin_client, ids) -> list[CoinPrice]` is new. It skips any coin whose `current_price` or
+  `last_updated` is `null`, so the service never sees an incomplete sample.
+- The response is parsed with `json.loads(res.text, parse_float=Decimal)`, so prices arrive as `Decimal`
+  with no float in between.
+
+**Service** (`coins/services.py`):
+
+```python
+async def refresh_prices(uow: AbstractUnitOfWork, coin_client: AsyncClient) -> None:
+    """Add each stored coin's current CoinGecko price to its history. Two short transactions, read and write,
+    so that no database connection is held while CoinGecko answers."""
+    async with uow:
+        ids = await uow.coins.list_ids()
+    if not ids:
+        return
+    prices = await get_prices(coin_client, ids)
+    async with uow:
+        await uow.coin_prices.add(prices)
+        await uow.commit()
+```
+
+`add_coins` stores only the catalogue entry. The coin's first price arrives with the next sync run, at most
+one interval later. Until then its price is `null`, which every reader handles anyway.
+
+**Repositories** (`coins/repository.py`):
+
+```python
+class CoinRepository:
+    ...  # add, exists, get_by_symbol, get_by_id, list, delete stay; update_market_data goes
+
+    async def list_ids(self) -> list[str]: ...
+
+    async def existing_ids(self, ids: Iterable[str]) -> list[str]:
+        """Which of these ids are in the catalogue, in the given order. Used for the default watchlist."""
+
+
+class CoinPriceRepository:
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def add(self, prices: Sequence[CoinPrice]) -> None:
+        """Insert the prices. One already stored for the same coin and time is skipped."""
+        if not prices:
+            return
+        stmt = insert(coin_price_table).on_conflict_do_nothing(index_elements=["coin_id", "ts"])
+        await self.session.execute(stmt, [{"coin_id": p.coin_id, "ts": p.ts, "price": p.price} for p in prices])
+
+    async def latest(self, coin_ids: Sequence[str], at: datetime | None = None) -> dict[str, CoinPrice]:
+        """The newest price per coin, or the newest at or before `at`. A coin with none is left out. One index
+        lookup per coin: never replace this with DISTINCT ON, which reads the whole history."""
+        newest = select(coin_price_table).where(coin_price_table.c.coin_id == coin_table.c.id)
+        if at is not None:
+            newest = newest.where(coin_price_table.c.ts <= at)
+        newest = newest.order_by(coin_price_table.c.ts.desc()).limit(1).lateral()
+        price = aliased(CoinPrice, newest)
+        stmt = select(price).select_from(coin_table).join(newest, true()).where(coin_table.c.id.in_(coin_ids))
+        result = await self.session.execute(stmt)
+        return {p.coin_id: p for p in result.scalars()}
+
+    async def series(
+        self, coin_ids: Sequence[str], start: datetime, end: datetime, bucket: timedelta
+    ) -> dict[str, list[CoinPrice]]:
+        """The last price in each bucket of [start, end), per coin: date_bin + DISTINCT ON over the range only,
+        which the (coin_id, ts) primary key serves."""
+```
+
+- **`latest` was compiled against SQLAlchemy 2.0.40**, the version in `uv.lock`. It produces the `LATERAL`
+  query shown under [Data model](#data-model).
+- **`DISTINCT ON` is fine in `series`**, because there it runs over one coin's rows inside `[start, end)`.
+  Only an unbounded "newest per coin" must not use it.
+- **`insert` is `sqlalchemy.dialects.postgresql.insert`**, for `ON CONFLICT DO NOTHING`. `CoinPrice` is
+  inserted with Core, not `session.add`, because `session.add` would fail the whole transaction on the first
+  duplicate instead of skipping it. `CoinPrice` is still mapped, for the reads.
+- **`CoinResponse`** (the coin endpoints) returns catalogue fields only. Prices reach the web app through
+  `/portfolio` and `/watchlist`.
+- **`uow.py`** gets `coin_prices: CoinPriceRepository`. `tests/fakes.py` gets the matching fake, which keeps
+  prices in a dict keyed by `(coin_id, ts)` so that a duplicate is skipped, as in Postgres.
+
+**Tests:**
+- `tests/coins/test_services.py`:
+  - a refresh adds one price per coin;
+  - a coin with a `null` price or time adds none;
+  - a second refresh with an unchanged `last_updated` adds nothing;
+  - a refresh doesn't change `coin`.
+- `tests/coins/test_coingecko.py`: `get_prices` parses prices as `Decimal` and skips incomplete coins.
+- `latest` and `series` are SQL, so their tests need Postgres. The rest of the suite runs without a database,
+  so these are left for a later integration-test setup. Until then the fake implements `latest(…, at=…)` with
+  the same semantics.
+
+### The sync process
+
+Prices are stored by a process of their own, never during a request. The API only reads them, so a slow or
+failing CoinGecko never slows down Home: the page shows the last stored prices, and their `ts` tells the UI
+how old they are.
+
+```
+sync process (every 5 min)            API (on each request)
+──────────────────────────            ─────────────────────
+CoinGecko /coins/markets              GET /portfolio, /watchlist, …
+   ↓                                     ↓
+append coin_price  ────────── DB ────▶  read coin + coin_price
+```
+
+**Script** (`vce/scripts/sync.py`, next to `migrate.py`):
+
+```python
+"""`vce-sync`: keep coin prices fresh. Runs forever, one refresh per tick, in a container of its own."""
+
+import asyncio
+import logging
+
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from vce.coins.services import refresh_prices
+from vce.orm import start_orm_mappers
+from vce.settings import BACKEND_DB_URL, COIN_API_URL, COIN_SYNC_INTERVAL_SECONDS
+from vce.uow import SqlAlchemyUnitOfWork
+from vce.utils import get_logger
+
+LOGGER = get_logger(__name__)
+
+
+async def run() -> None:
+    start_orm_mappers()
+    engine = create_async_engine(BACKEND_DB_URL)
+    sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with AsyncClient(base_url=COIN_API_URL) as coin_client:
+            while True:
+                try:
+                    await refresh_prices(SqlAlchemyUnitOfWork(sessionmaker), coin_client)
+                except Exception:
+                    # CoinGecko down, rate-limited, or the DB not migrated yet: try again next tick
+                    LOGGER.exception("Price sync failed")
+                await asyncio.sleep(COIN_SYNC_INTERVAL_SECONDS)
+    finally:
+        await engine.dispose()
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s [%(name)s] %(message)s")
+    asyncio.run(run())
+```
+
+- **It reuses the API's code paths.** The `refresh_prices` service (see
+  [Changes to the `coins` package](#changes-to-the-coins-package)), the unit of work and the ORM mappers, so
+  the sync has no database code of its own. It builds the engine and the CoinGecko client the way the `lifespan`
+  in `app.py` does.
+- **One failed tick doesn't stop the process.** The exception is logged and the next tick retries. This also
+  covers the first ticks after a fresh deploy, before `api` has run the migrations.
+- **Stopping is safe.** `docker stop` sends SIGTERM, which ends the process at once. Each tick writes in one
+  transaction, so an interrupted tick rolls back and leaves no half-written prices.
+- **The interval is measured from the end of a tick**, so ticks never overlap even if CoinGecko is slow.
+
+**Entry point** (`pyproject.toml`):
+
+```toml
+[project.scripts]
+vce-migrate = "vce.scripts.migrate:main"
+vce-sync = "vce.scripts.sync:main"
+```
+
+**Setting** (`settings.py`): `COIN_SYNC_INTERVAL_SECONDS = int(os.getenv("COIN_SYNC_INTERVAL_SECONDS", 300))`.
+
+**Compose service** (dev and prod), the same image as `api` with a different command:
+
+```yaml
+  sync:
+    build:                      # prod: image: miromlynarik/vce-api:prod
+      context: ./api
+      dockerfile: Dockerfile.dev
+    container_name: sync
+    command: ["vce-sync"]
+    environment:
+      - BACKEND_DB_USER=postgres
+      - BACKEND_DB_PASSWORD=postgres
+      - BACKEND_DB_HOST=db
+      - BACKEND_DB_NAME=postgres
+    depends_on:
+      - db
+      - api                     # api runs the migrations on start
+    restart: always
+    volumes:                    # dev only, like api: restart the container to pick up code changes
+      - ./api/vce:/app/vce
+    networks:
+      - caddy
+```
+
+The image needs no change: `uv sync` installs the `vce-sync` entry point into the venv, which is on `PATH`,
+and `command:` replaces the `CMD` (migrate + start the API), so `vce-sync` runs as PID 1 and receives
+`docker stop`'s SIGTERM.
+
+**Why its own container:**
+
+- Running it in the API `lifespan` would start one loop per worker process, and API restarts would stop it.
+  If the lifespan is preferred anyway, the loop needs a Postgres advisory lock so that only one runs.
+- A task queue (Celery, arq) or a scheduler library pays off with many jobs, retries, or jobs started by
+  users. This is one periodic job with one CoinGecko call per tick, so a loop is enough.
+
+**Rate limits:** the docs read for this analysis don't state the Demo plan's per-minute limit. Each successful
+call uses one credit from the monthly quota. One call per tick is about 9k calls a month at 5 minutes, or 43k
+at 1 minute. Check against the plan in the CoinGecko dashboard. Add an optional `COIN_API_KEY` setting, sent as
+the `x-cg-demo-api-key` header.
+
+## Prerequisites and risks
+
+- **The coin endpoints are unauthenticated.** Today anyone can `POST` or `DELETE /coins`. Once holdings
+  reference coins, `DELETE` either fails on the `RESTRICT` FK or, worse, would cascade into watchlists. Lock
+  these endpoints down (admin-only or a CLI script) before phase 2.
+- **Symbols aren't unique.** `POST /coins {symbol: "eth"}` adds *every* CoinGecko coin with that symbol,
+  including look-alike tokens. Proposal: seed a curated catalogue by CoinGecko id, e.g. the top 50 by market
+  cap, from a script.
+- **Single quote currency.** Everything is valued in `VS_CURRENCY` (`usd`). Coinbase shows the user's local
+  currency, and per-user currency is out of scope.
+- **Stale prices.** If the sync process stops, Home silently shows old values. `/portfolio` returns
+  `prices_at` (the oldest `ts` among the prices used) and `/watchlist` a `price_at` per coin, so the UI can
+  flag it.
+- **The `latest` rule.** The current price must be read through `CoinPriceRepository.latest`. A
+  `DISTINCT ON (coin_id)` query written elsewhere would read the whole price history and get slower every
+  month.
+
+## Tests
+
+- **Domain:** `PortfolioHistory` for an empty ledger, a grant only, a buy mid-range, a sell to zero, a range
+  that starts before the account existed, and a missing price bucket (carry the last price forward). `Wallet`
+  for buys, sells and insufficient funds.
+  `Portfolio` for the 24 h changes, including a coin with no price 24 h ago (`null`, not a shorter change).
+- **Services:** the grant on sign-up for both password and GitHub accounts, watchlist add/remove/reorder
+  idempotency, reorder with a different set (409), `refresh_prices` appending samples.
+- **Routers:** 401 without a token, 422 on an unknown range, the response shapes.
+
+## Open decisions
+
+1. **Grant amount, and when it's given.** **Proposal:** 10,000 USD on account creation, in the same
+   transaction as the user row.
+2. **Ship buy/sell with Home, or after?** Without it, the Crypto section and chart have nothing to show.
+   **Proposal:** a minimal market buy/sell service and endpoint in phase 3, with the UI as a separate task.
+3. **Header change vs. Crypto section change.** Both now use the same prices (our own history), so the only
+   remaining difference is a trade within the last 24 h. The header compares the portfolio's value then and
+   now. The Crypto section applies the price change to today's amounts. **Proposal:** accept the difference,
+   which is close to what Coinbase shows. Alternatively compute both the per-coin way, but then the header no
+   longer matches the `24H` chart.
+4. **Default watchlist for new users.** **Proposal:** Bitcoin and Ethereum, like Coinbase, added with the grant.
+5. ~~`Float` → `Numeric` for `coin` prices.~~ **Settled by the one-table design:** the price columns leave
+   `coin`, and `coin_price.price` is `Numeric(38, 18)` from the start. Balance × price is exact decimal
+   arithmetic end to end.
+6. **Price history retention.** **Proposal:** keep every sample for now, and downsample rows older than 7 days
+   to hourly once the table gets big. Downsampling must never remove a coin's newest sample, because that is
+   its current price. Touching only rows older than 7 days guarantees it while the sync is running.
+7. **Sync job interval.** **Proposal:** 5 minutes, which matches the finest bucket.
