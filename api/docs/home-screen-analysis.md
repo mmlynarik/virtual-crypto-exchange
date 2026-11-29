@@ -114,7 +114,7 @@ The primary key is `(coin_id, ts)`. It's the index behind every read below.
 | --- | --- | --- |
 | The current price per coin | header, holdings, watchlist, a trade's execution price | `latest(coin_ids)` |
 | The price 24 h ago per coin | every 24 h change | `latest(coin_ids, at=now − 24h)` |
-| A bucketed series | chart, sparklines | `series(coin_ids, start, end, bucket)`: Postgres `date_bin` (Postgres 14+, we run 15), last price per bucket |
+| Each coin's price as of each point of a time grid | chart, sparklines | `series(coin_ids, grid)` (see [Price series](#price-series-prices-as-of-a-time-grid)) |
 
 `latest` looks each coin up separately, as a `LATERAL` subquery that reads one row from the primary key:
 
@@ -133,17 +133,132 @@ WHERE coin.id IN (:coin_ids);
 
 **Never use `DISTINCT ON (coin_id)` to read the newest prices.** Postgres can't skip through the index to the
 next coin, so it reads the whole history, millions of rows a year. The `LATERAL` form costs one short index
-lookup per coin, however long the history grows. Because `latest` is the only place this query is written,
-the rule is easy to keep.
+lookup per coin, however long the history grows. Because `latest` and `series` are the only places these
+queries are written, the rule is easy to keep.
 
-| Range | Bucket | Points |
+### Price series: prices as of a time grid
+
+The chart and the sparklines don't group samples into buckets. `series` answers the same question as
+`latest(at=…)`, once per point of a time grid:
+
+> each coin's price **as of** each grid point = its newest sample at or before that point
+
+**Python decides *when* to look, SQL decides *what the price was*:**
+
+```
+service                    time_grid(...)                series(coin_ids, grid)                    Postgres
+───────                    ──────────────                ──────────────────────                    ────────
+now = 10:07:30      ──▶    [09:55, 10:00,         ──▶   binds grid as one array param   ──▶      unnest → rows
+                            10:05, 10:07:30]             + coin_ids as another                    LATERAL lookup per (coin, t)
+                                                                                         ◀──      rows (coin_id, t, price)
+dict[coin_id, list]  ◀──────────────────────────────    groups the rows by coin
+```
+
+**The query.** The grid and the coin ids each travel as one array parameter, so it's one query however many
+points there are:
+
+```sql
+SELECT coin.id AS coin_id, point.t AS ts, as_of.price
+FROM unnest(:coin_ids::varchar[]) AS coin(id)
+JOIN unnest(:grid::timestamptz[]) AS point(t) ON true
+JOIN LATERAL (
+    SELECT coin_price.price FROM coin_price
+    WHERE coin_price.coin_id = coin.id AND coin_price.ts <= point.t
+    ORDER BY coin_price.ts DESC
+    LIMIT 1
+) AS as_of ON true
+ORDER BY coin.id, point.t
+```
+
+1. `unnest` turns each array into rows.
+2. `JOIN … ON true` pairs every coin with every point.
+3. `JOIN LATERAL` runs the inner query once per pair, with that pair's `coin.id` and `point.t`: one
+   primary-key lookup. `LATERAL` is what lets the inner query see the outer rows.
+
+**Worked example.** The grid is `[09:55, 10:00, 10:05, 10:07:30]`. `coin_price` has Bitcoin samples at 09:52
+(100), 10:01 (101) and 10:06 (102), and one Ethereum sample at 10:02 (50):
+
+| coin | point | newest sample ≤ point | price |
+| --- | --- | --- | --- |
+| bitcoin | 09:55 | 09:52 | 100 |
+| bitcoin | 10:00 | 09:52 | **100**, carried forward over the gap |
+| bitcoin | 10:05 | 10:01 | 101 |
+| bitcoin | 10:07:30 | 10:06 | 102, the same as `latest()` |
+| ethereum | 09:55, 10:00 | none | **rows dropped**: the inner join finds nothing |
+| ethereum | 10:05, 10:07:30 | 10:02 | 50 |
+
+`series` groups the rows by coin. Each returned `CoinPrice.ts` is the **grid point**, not the sample's own
+time: "Bitcoin's price as of 10:00 was 100".
+
+**Why as-of points and not buckets** (`date_bin` + `DISTINCT ON`, the last price in each bucket):
+
+- **Gaps fill themselves.** A step without a sample (CoinGecko didn't update the coin, a sync run failed)
+  still gets a point: the last price before it. With buckets, an empty bucket is missing and needs a
+  carry-forward step in Python.
+- **The first point is right.** It uses the last price *before* the range. Buckets only see samples inside the
+  range, so the first one could be empty or late.
+- **The chart and the header agree by construction.** The grid's last point is `now`, so the chart ends at
+  exactly `latest()`.
+- **One rule for every price read.** `latest` reads one point in time, `series` many, and neither ever scans
+  the history.
+
+**Cost:** one index lookup per coin per point, always in the newest part of the index, so milliseconds that
+don't grow with the history:
+
+| Use | Points × coins | Lookups |
 | --- | --- | --- |
-| `1H` | 5 min | 12 |
-| `24H` | 15 min | 96 |
-| `1W` | 1 h | 168 |
-| `1M` | 6 h | ~120 |
-| `1Y` | 1 day | 365 |
-| `All` | 1 day | since the account was created |
+| Watchlist sparklines (24 h at 1 h) | 25 × ~5 | ~125 |
+| Portfolio chart `24H` | 97 × coins held | ~1,000 for 10 coins |
+| Portfolio chart `1Y` | 366 × coins held | ~3,700 for 10 coins |
+
+**The grid**, built in Python and aligned to UTC (`vce/utils.py`, because the portfolio and watchlist
+packages both use it, following the helper rule in `AGENTS.md`):
+
+```python
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def time_grid(start: datetime, end: datetime, step: timedelta) -> list[datetime]:
+    """The whole multiples of step (counted from the Unix epoch, so in UTC) from start up to, not including,
+    end; then end itself."""
+    steps, rest = divmod(start - EPOCH, step)
+    t = EPOCH + (steps if not rest else steps + 1) * step
+    grid = []
+    while t < end:
+        grid.append(t)
+        t += step
+    return grid + [end]
+```
+
+- **Aligned to whole steps** (:00, :05, :10 and so on), not to "now minus an hour". Two requests a minute
+  apart share every point but the last, so the chart doesn't shift sideways between refreshes.
+- **`now` is always the last point**, so the chart ends at the header value.
+- **Pure**, so it's tested without a database.
+
+Run with `now = 10:07:30` UTC:
+
+| Range | Step | Points | First point | Last two |
+| --- | --- | --- | --- | --- |
+| `1H` | 5 min | 13 | 09:10 | 10:05, **10:07:30** |
+| `24H` | 15 min | 97 | yesterday 10:15 | 10:00, **10:07:30** |
+| `1W` | 1 h | 169 | | |
+| `1M` | 6 h | 121 | 30 Oct 12:00 | |
+| `1Y` | 1 day | 366 | 30 Nov 2025 00:00 | |
+| `ALL` | 1 day | one per day since the account was created | | |
+
+`ChartRange` holds the period and step of each range, and `ChartRange.grid(now, since)` clamps the start to
+the account's `created_at`. `ALL` starts there. The watchlist sparkline uses
+`time_grid(now − 24h, now, 1h)`.
+
+**Edge cases:**
+
+- **Points before a coin's first sample are left out**, as `latest` leaves out a coin without a price. A new
+  coin's sparkline is shorter until it has 24 h of history, and charts are short for the first days after
+  deploy.
+- **A stopped sync draws a flat line**: the last price, carried forward. Staleness is flagged separately,
+  through `prices_at` and `price_at`.
+- **Days are UTC days.** `1Y` and `ALL` points fall on 00:00 UTC. Per-user time zones are out of scope, like
+  per-user currency.
 
 **Size.** One 5-minute sample per coin adds about 105k rows a year. For 50 coins that's about 5M rows a year,
 which is fine for Postgres with that primary key. Downsampling old 5-minute rows can wait (open decision 6).
@@ -236,7 +351,7 @@ vce/
 │   └── exceptions.py      InsufficientCash, InsufficientCoins
 │
 ├── portfolio/             use cases only, no tables (unlike auth, which has refresh_token)
-│   ├── domain.py          ChartRange (1H … ALL: period + bucket), Change(amount, percent),
+│   ├── domain.py          ChartRange (1H … ALL: period, step, grid()), Change(amount, percent),
 │   │                      Portfolio (wallet × current prices), PortfolioHistory (ledger × price series)
 │   ├── schemas.py         PortfolioResponse, HoldingValue, PortfolioHistoryResponse, ValuePoint
 │   ├── services.py        get_portfolio, get_portfolio_history
@@ -253,6 +368,7 @@ vce/
 │   └── router.py          prefix /watchlist
 │
 ├── scripts/sync.py        vce-sync: loop that calls coins.services.sync_coins
+├── utils.py               + time_grid (chart and sparkline points)
 ├── orm.py                 + mappers for CoinPrice, Wallet, Holding, LedgerEntry, Watchlist, WatchlistItem
 └── uow.py                 + coin_prices, wallets, ledger, watchlists repositories
 ```
@@ -271,8 +387,9 @@ Following the "fat models" guideline in `AGENTS.md`:
   and do no I/O. They hold most of the arithmetic and are tested without fakes. Since `Coin` carries no
   price, the services pass prices next to the coins, e.g.
   `Portfolio(wallet, prices_now: dict[str, CoinPrice], prices_24h_ago: dict[str, CoinPrice])`.
-- **`ChartRange`** is a `StrEnum` whose members know their `period` and `bucket`. The router takes it as a
-  query parameter, so FastAPI answers 422 for an unknown range.
+- **`ChartRange`** is a `StrEnum` whose members know their `period` and `step`, and whose `grid(now, since)`
+  returns the chart's points (see [Price series](#price-series-prices-as-of-a-time-grid)). The router takes
+  it as a query parameter, so FastAPI answers 422 for an unknown range.
 
 ### Domain classes
 
@@ -777,13 +894,14 @@ value(t) = cash(t) + Σ_coin  amount_coin(t) × price_coin(t)
 
 - `cash(t)` and `amount_coin(t)` are **step functions** that change only at the user's transactions. Replay
   the user's ledger (small) in time order.
-- `price_coin(t)` comes from `CoinPriceRepository.series`, bucketed for the range.
-- Merge the two on the bucket grid. The **last point** uses `latest()`, the same prices as the header, so
-  the chart ends exactly at the header value.
+- `price_coin(t)` comes from `CoinPriceRepository.series` on the range's grid, `ChartRange.grid(now, since)`.
+- The ledger is replayed as of the same points, so every term of `value(t)` means "as of t". The grid's
+  **last point** is `now`, where `series` returns the same prices as `latest()`, so the chart ends exactly at
+  the header value.
 - The chart starts no earlier than the account's `created_at`. Before that, the user had nothing.
 
-This belongs in a domain class, e.g. `PortfolioHistory(transactions, prices).values(buckets)`. It is pure, so
-it can be unit-tested without a database.
+This belongs in a domain class, e.g. `PortfolioHistory(transactions, prices).values(grid)`. It is pure, so it
+can be unit-tested without a database.
 
 ### One source for every 24 h change
 
@@ -819,7 +937,7 @@ prefix per router.
 | --- | --- | --- |
 | `GET` | `/portfolio` | Header, split rows, Crypto and Cash sections in one response (see below) |
 | `GET` | `/portfolio/history?range=1H\|24H\|1W\|1M\|1Y\|ALL` | `{ range, points: [{ t, value }] }`. Unknown range → 422 (enum). |
-| `GET` | `/watchlist` | `[{ coin, price, price_at, change_24h_percent, sparkline: [price…] }]` in `position` order. The sparkline is 24 h at 1 h buckets from `coin_price`. `price` and `price_at` are `null` for a coin with no sample yet, and `change_24h_percent` is `null` without a sample 24 h old. |
+| `GET` | `/watchlist` | `[{ coin, price, price_at, change_24h_percent, sparkline: [price…] }]` in `position` order. The sparkline is the price as of each hour of the last 24 h, plus now: `series(ids, time_grid(now − 24h, now, 1h))`. `price` and `price_at` are `null` for a coin with no sample yet, and `change_24h_percent` is `null` without a sample 24 h old. |
 | `PUT` | `/watchlist/{coin_id}` | 204. Idempotent add at the end. Unknown coin → 404. |
 | `DELETE` | `/watchlist/{coin_id}` | 204. Idempotent. |
 | `PUT` | `/watchlist` | 204. Body is the ordered list of `coin_id`. Must be the same set as stored, otherwise 409. |
@@ -1141,17 +1259,39 @@ class CoinPriceRepository:
         result = await self.session.execute(stmt)
         return {p.coin_id: p for p in result.scalars()}
 
-    async def series(
-        self, coin_ids: Sequence[str], start: datetime, end: datetime, bucket: timedelta
-    ) -> dict[str, list[CoinPrice]]:
-        """The last price in each bucket of [start, end), per coin: date_bin + DISTINCT ON over the range only,
-        which the (coin_id, ts) primary key serves."""
+    async def series(self, coin_ids: Sequence[str], grid: Sequence[datetime]) -> dict[str, list[CoinPrice]]:
+        """Each coin's price as of each grid point: its newest sample at or before the point, in grid order. A
+        point before the coin's first sample is left out. The returned CoinPrice.ts is the grid point."""
+        coin = func.unnest(literal(list(coin_ids), ARRAY(String))).table_valued("id").render_derived(name="coin")
+        point = (
+            func.unnest(literal(list(grid), ARRAY(DateTime(timezone=True))))
+            .table_valued("t")
+            .render_derived(name="point")
+        )
+        as_of = (
+            select(coin_price_table.c.price)
+            .where(coin_price_table.c.coin_id == coin.c.id, coin_price_table.c.ts <= point.c.t)
+            .order_by(coin_price_table.c.ts.desc())
+            .limit(1)
+            .lateral("as_of")
+        )
+        stmt = (
+            select(coin.c.id.label("coin_id"), point.c.t.label("ts"), as_of.c.price)
+            .select_from(coin.join(point, true()).join(as_of, true()))
+            .order_by(coin.c.id, point.c.t)
+        )
+        prices: dict[str, list[CoinPrice]] = defaultdict(list)
+        for row in await self.session.execute(stmt):  # ordered by coin, then point
+            prices[row.coin_id].append(CoinPrice(coin_id=row.coin_id, ts=row.ts, price=row.price))
+        return prices
 ```
 
-- **`latest` was compiled against SQLAlchemy 2.0.40**, the version in `uv.lock`. It produces the `LATERAL`
-  query shown under [Data model](#data-model).
-- **`DISTINCT ON` is fine in `series`**, because there it runs over one coin's rows inside `[start, end)`.
-  Only an unbounded "newest per coin" must not use it.
+- **`latest` and `series` were compiled against SQLAlchemy 2.0.40**, the version in `uv.lock`. They produce
+  the queries shown under [Data model](#data-model) and
+  [Price series](#price-series-prices-as-of-a-time-grid). `ARRAY` is
+  `sqlalchemy.dialects.postgresql.ARRAY`.
+- **`series` builds its `CoinPrice` objects itself** instead of loading mapped rows, because each `ts` is a
+  grid point, not a stored sample. The objects aren't tracked by the session, and nothing writes them back.
 - **`insert` is `sqlalchemy.dialects.postgresql.insert`**, for `ON CONFLICT`. Both writes use Core, not
   `session.add`: `session.add` would fail the whole transaction on the first existing row instead of skipping
   (`coin_price`) or updating it (`coin`). Both classes are still mapped, for the reads.
@@ -1179,7 +1319,11 @@ class CoinPriceRepository:
 - `tests/coins/test_repository.py` (`db`, see [Database tests](#database-tests)):
   - `latest` returns the newest price per coin, and with `at=` the newest at or before it;
   - `latest` leaves out a coin without a price;
-  - `series` returns the last price per bucket;
+  - `series` returns each coin's price as of each grid point;
+  - `series` carries the previous price over a step without a sample;
+  - `series`' first point uses a sample from before the grid starts;
+  - `series` leaves out points before a coin's first sample;
+  - `series`' last point, at `now`, equals `latest()`;
   - `add` skips a price already stored for the same coin and time;
   - `upsert` inserts new coins and updates the catalogue fields of stored ones.
 
@@ -1313,9 +1457,9 @@ the `x-cg-demo-api-key` header.
 - **Stale prices.** If the sync process stops, Home silently shows old values. `/portfolio` returns
   `prices_at` (the oldest `ts` among the prices used) and `/watchlist` a `price_at` per coin, so the UI can
   flag it.
-- **The `latest` rule.** The current price must be read through `CoinPriceRepository.latest`. A
-  `DISTINCT ON (coin_id)` query written elsewhere would read the whole price history and get slower every
-  month.
+- **The `latest` rule.** Prices must be read through `CoinPriceRepository.latest` and `series`. A
+  `DISTINCT ON (coin_id)` query, or a bucketed scan of the range, written elsewhere would read large parts of
+  the price history and get slower every month.
 
 ## Database tests
 
@@ -1460,8 +1604,9 @@ test`), and `uv run pytest -m "not db"` runs the rest without the container.
 ## Tests
 
 - **Domain:** `PortfolioHistory` for an empty ledger, a grant only, a buy mid-range, a sell to zero, a range
-  that starts before the account existed, and a missing price bucket (carry the last price forward). `Wallet`
-  for buys, sells and insufficient funds.
+  that starts before the account existed, and a coin missing from a grid point (no price yet). `Wallet` for
+  buys, sells and insufficient funds. `time_grid` (`tests/test_utils.py`) for alignment to whole steps, a start
+  exactly on a step, and `now` as the last point. `ChartRange.grid` for clamping to the account's creation.
   `Portfolio` for the 24 h changes, including a coin with no price 24 h ago (`null`, not a shorter change).
 - **Services:** the grant on sign-up for both password and GitHub accounts, watchlist add/remove/reorder
   idempotency, reorder with a different set (409), `sync_coins` upserting the catalogue and appending
@@ -1486,7 +1631,7 @@ test`), and `uv run pytest -m "not db"` runs the rest without the container.
 6. **Price history retention.** **Proposal:** keep every sample for now, and downsample rows older than 7 days
    to hourly once the table gets big. Downsampling must never remove a coin's newest sample, because that is
    its current price. Touching only rows older than 7 days guarantees it while the sync is running.
-7. **Sync job interval.** **Proposal:** 5 minutes, which matches the finest bucket.
+7. **Sync job interval.** **Proposal:** 5 minutes, which matches the finest grid step (`1H`).
 8. **CI test workflow.** Postponed to a later stage. Today CI only builds and pushes images, so neither the
    tests nor the pre-commit checks run on push. When added, the workflow runs a `postgres:15` service
    container on port 5433 and points `TEST_DATABASE_URL` at it. The fixtures stay the same.
