@@ -17,6 +17,8 @@ routes) and a running sync process.
 - **Each PR updates the docs it affects** (`README.md`, `api/README.md`, `AGENTS.md`, the `fastapi-router`
   skill), and ticks its step in this file.
 - PRs are opened on GitHub (`gh` isn't installed locally).
+- **Each step's Goal, Scope and Acceptance are written to stand alone,** so they can become the content of a
+  Linear issue. That's why they name files and design sections in plain text instead of linking them.
 
 | # | Branch | PR title | Depends on | Manual release step |
 | --- | --- | --- | --- | --- |
@@ -34,85 +36,149 @@ Steps 3, 4 and 5 only depend on step 2, so their order among themselves can chan
 
 ### 1. Add Postgres-backed database tests
 
-**Goal:** the test setup from [Database tests](home-screen-analysis.md#database-tests), proven by a first
-test against real Postgres.
+Branch `home/1-test-db` · depends on nothing · design: `api/docs/home-screen-analysis.md`, section "Database
+tests"
 
-- `tests/conftest.py`:
-  - `migrated_database_url` (session): the `_test` name guard, then `DROP DATABASE … WITH (FORCE)` and
-    `CREATE DATABASE` in autocommit, then `alembic upgrade head` and `command.check`.
-  - `anyio_backend`, `sessionmaker` (the outer transaction with `join_transaction_mode="create_savepoint"`),
-    and `uow`.
-  - A clear stop with a hint when the `db` container isn't reachable.
-- `pyproject.toml`: register the `db` marker.
+#### Goal
+
+The backend tests can run against a real Postgres. Repository SQL, CHECK constraints and the migrations can
+then be tested, which fakes can't do. Each run uses a fresh `vce_test` database on the dev Postgres
+container, built by the real migrations, and each test runs inside an outer transaction that is rolled back,
+with services' commits turned into savepoints.
+
+#### Scope
+
+- `api/tests/conftest.py`:
+  - `migrated_database_url` (session scope): refuses a database name that doesn't end in `_test`; runs
+    `DROP DATABASE … WITH (FORCE)` and `CREATE DATABASE` in autocommit; then `alembic upgrade head` and
+    `command.check`.
+  - `anyio_backend` (returns `"asyncio"`).
+  - `sessionmaker`: one connection, an outer transaction, sessions with
+    `join_transaction_mode="create_savepoint"`, rolled back after the test.
+  - `uow`: a `SqlAlchemyUnitOfWork` on that sessionmaker.
+  - When the `db` container isn't reachable, the run stops with a hint to start it.
+- `api/pyproject.toml`: register the `db` marker.
 - `justfile`: a `test` recipe that starts the `db` container, then runs pytest.
-- First database tests (`tests/user/test_repository.py`), using code that already exists:
+- First database tests, `api/tests/user/test_repository.py`, on code that already exists:
   - `UsersRepository` stores a user and finds them by email and by GitHub id;
   - the email-lowercase CHECK constraint rejects an uppercase email;
   - a `UniqueViolation` on commit leaves the outer transaction usable (the savepoint rollback works).
-- Docs: `README.md` and `AGENTS.md` get `just test` and `-m "not db"`, and a note that the `db` container
-  must run.
+- Docs: `README.md` and `api/AGENTS.md` get `just test`, `-m "not db"`, and a note that the `db` container must
+  run.
 
-**Done when:** `just test` passes. Stopping the `db` container gives the hint instead of a stack trace.
-`-m "not db"` runs without Docker. Introducing a model change without a migration makes every `db` test error
-with the list of differences.
+Out of scope: a CI workflow that runs the tests.
 
-**Release:** nothing changes in prod. The PR touches `api/`, so CI rebuilds and Watchtower restarts the API
-with the same behaviour.
+#### Acceptance
+
+- [ ] `just test` passes, including the new `db` tests.
+- [ ] With the `db` container stopped, the run stops with the hint, not a stack trace.
+- [ ] `uv run pytest -m "not db"` passes without Docker.
+- [ ] A model change without a migration makes every `db` test error with the list of differences.
+- [ ] A `TEST_DATABASE_URL` whose database name doesn't end in `_test` stops the run before anything is dropped.
+- [ ] The dev database is untouched by a test run.
+- [ ] `uv run pre-commit run --all-files` passes.
+
+#### Release
+
+Nothing changes in prod. The PR touches `api/`, so CI rebuilds and Watchtower restarts the API with the same
+behaviour.
 
 ### 2. Split coins into a catalogue and a price history
 
-**Goal:** [Coin catalogue](home-screen-analysis.md#coin-catalogue) and
-[Changes to the `coins` package](home-screen-analysis.md#changes-to-the-coins-package), without the process that
-runs the sync (step 3).
+Branch `home/2-coin-catalogue` · depends on step 1 · design: `api/docs/home-screen-analysis.md`, sections "Coin
+catalogue", "Prices (new): `coin_price`" and "Changes to the `coins` package"
+
+#### Goal
+
+`coin` holds only what a coin is (catalogue), and every price, including the current one, is a row in
+`coin_price`. The catalogue is a fixed list of CoinGecko ids in the code, kept in `coin` by `sync_coins` from
+the same `/coins/markets` call that brings the prices. The coin endpoints become read-only, and the API no
+longer calls CoinGecko itself.
+
+#### Scope
 
 - **Migration `0010`:**
   - `coin`: add `image_url`; `max_supply` becomes `Numeric(38, 18)`; drop `current_price`, `market_cap`,
     `circulating_supply`, `total_supply` and `last_updated`.
-  - Create `coin_price`.
+  - Create `coin_price` (`coin_id`, `ts`, `price Numeric(38, 18)`, primary key `(coin_id, ts)`).
   - `DELETE FROM coin`: today's rows were added by symbol and may include look-alike tokens. Nothing references
     coins yet, and the first sync run refills the catalogue from the list.
-- **Code:**
-  - `coins/catalogue.py` with `CATALOGUE_COIN_IDS`.
+- **Code** (`api/vce/coins/`):
+  - `catalogue.py` with `CATALOGUE_COIN_IDS` (the 20 coins in the design, no stablecoins).
   - `Coin` (catalogue only) and `CoinPrice`, with their ORM mappings.
-  - `CoinMarket` and `get_markets`, replacing `get_coins_data` and `get_coin_ids_from_symbol`.
+  - `CoinMarket` and `get_markets` (batches of 250, `page=1`, `Decimal` parsing, `raise_for_status`),
+    replacing `get_coins_data` and `get_coin_ids_from_symbol`.
   - `CoinRepository.upsert` and `existing_ids`.
-  - `CoinPriceRepository.add` and `latest`.
-  - `sync_coins`, replacing `refresh_coins`.
-  - The read-only router: `GET /coins` and `GET /coins/{id}`, with `get_catalogue` and `get_coin`.
-  - `uow.coin_prices`, and the matching fakes.
+  - `CoinPriceRepository.add` (`ON CONFLICT DO NOTHING`) and `latest` (the `LATERAL` query).
+  - `sync_coins`, replacing `refresh_coins`: one transaction, coins upserted before their prices, a warning
+    for ids CoinGecko doesn't return.
+  - The read-only router: `GET /coins` and `GET /coins/{id}` (404), with `get_catalogue` and `get_coin`.
+  - `uow.coin_prices`, and the matching fakes in `api/tests/fakes.py`.
 - **Removed:** `POST /coins`, `DELETE /coins/{id}`, `GET /coins/{symbol}`, `add_coins`, `delete_coin`,
-  `CoinCreate`, `InvalidCoinSymbol`, `CoinAlreadyExists`, and the coin client in the API's `lifespan` and
-  `CoinClient`. After this step the API itself never calls CoinGecko. The `fastapi-router` skill drops
-  `CoinClient` from its dependency table.
-- **Tests:** as listed in the design for `test_services.py`, `test_coingecko.py`, `test_router.py` and
-  `test_repository.py` (`db`: `latest`, `add`, `upsert`). The old add, get, delete and refresh tests go.
+  `CoinCreate`, `InvalidCoinSymbol`, `CoinAlreadyExists`, the coin client in the API's `lifespan`, and
+  `CoinClient`. The `fastapi-router` skill drops `CoinClient` from its dependency table.
+- **Tests:** `test_services.py`, `test_coingecko.py`, `test_router.py` and `test_repository.py` (`db`:
+  `latest`, `add`, `upsert`) in `api/tests/coins/`, as listed in the design. The old add, get, delete and
+  refresh tests go.
 
-**Done when:** all tests pass, `alembic check` finds no differences, and calling `sync_coins` once by hand
-against the dev database (e.g. from a Python shell) fills `coin` and `coin_price` with the 20 coins.
+Out of scope: the process that runs `sync_coins` periodically (step 3), and `series` (step 4).
 
-**Release:** the migration runs on deploy and empties prod's `coin` table. Until step 3 is released nothing
-runs the sync, so `GET /coins` returns an empty catalogue. Nothing in the web app calls the coin endpoints, so
-users see no change.
+#### Acceptance
+
+- [ ] `just test` passes, and `alembic check` finds no differences.
+- [ ] Calling `sync_coins` once by hand against the dev database (e.g. from a Python shell) fills `coin` with
+  the 20 coins and `coin_price` with one price each.
+- [ ] A second call with no CoinGecko update adds no prices, and a changed name or image updates the coin.
+- [ ] `GET /coins` returns the catalogue and `GET /coins/{id}` one coin, with catalogue fields only. An
+  unknown id gets 404.
+- [ ] `POST /coins` and `DELETE /coins/{id}` no longer exist.
+- [ ] Nothing in `api/vce/` outside `coins/coingecko.py` and the sync references CoinGecko.
+- [ ] `uv run pre-commit run --all-files` passes.
+
+#### Release
+
+The migration runs on deploy and empties prod's `coin` table. Until step 3 is released nothing runs the sync,
+so `GET /coins` returns an empty catalogue. Nothing in the web app calls the coin endpoints, so users see no
+change.
 
 ### 3. Add the vce-sync price sync process
 
-**Goal:** [The sync process](home-screen-analysis.md#the-sync-process).
+Branch `home/3-sync-process` · depends on step 2 · design: `api/docs/home-screen-analysis.md`, section "The sync
+process"
 
-- `vce/scripts/sync.py` and the `vce-sync` entry point in `pyproject.toml`.
-- `settings.py`: `COIN_SYNC_INTERVAL_SECONDS` (default 300), and an optional `COIN_API_KEY`, sent as the
-  `x-cg-demo-api-key` header when it's set.
-- A `sync` service in `docker-compose-dev.yaml` and in `docker-compose-prod.yaml`. In prod it uses the
-  `vce-api:prod` image with `command: ["vce-sync"]`, and the Watchtower label so new images restart it too.
+#### Goal
+
+Coin prices stay fresh without the API ever calling CoinGecko: a separate process, `vce-sync`, runs
+`sync_coins` every 5 minutes in a container of its own, in dev and prod. A failed run is logged and retried on
+the next one, so a CoinGecko outage never stops the process or the API.
+
+#### Scope
+
+- `api/vce/scripts/sync.py` (`run()` loop and `main()`), and the `vce-sync` entry point in `api/pyproject.toml`.
+- `api/vce/settings.py`: `COIN_SYNC_INTERVAL_SECONDS` (default 300), and an optional `COIN_API_KEY`, sent as
+  the `x-cg-demo-api-key` header when it's set.
+- A `sync` service in `docker-compose-dev.yaml` (bind-mounting `./api/vce`, like `api`) and in
+  `docker-compose-prod.yaml`: the `vce-api:prod` image with `command: ["vce-sync"]`, and the Watchtower label
+  so new images restart it too.
 - `.env.example`: `COIN_API_KEY`, commented as optional.
 - Docs: the `sync` service in the `README.md` service tables.
-- **Tests:** `run()` builds its own engine, so it isn't unit-tested (see the design). A test checks that the
-  CoinGecko client sends the API key header only when `COIN_API_KEY` is set.
+- **Tests:** `run()` builds its own engine, so it isn't unit-tested. A test checks that the CoinGecko client
+  sends the API key header only when `COIN_API_KEY` is set.
 
-**Done when:** `just rundev` starts `sync`, and within one interval `coin` holds 20 coins and `coin_price`
-grows every 5 minutes. Stopping CoinGecko access (e.g. a wrong base URL) logs errors without stopping the
-process.
+Out of scope: a CI workflow; monitoring or alerting beyond the container logs.
 
-**Release:** the image deploys automatically, but **compose changes don't**. On the server, after the merge:
+#### Acceptance
+
+- [ ] `just rundev` starts `sync`. Within one interval `coin` holds 20 coins, and `coin_price` grows every 5
+  minutes.
+- [ ] With CoinGecko unreachable (e.g. a wrong base URL), the process logs an error per run and keeps running.
+- [ ] `docker stop sync` stops it without leaving half-written prices.
+- [ ] The API key header is sent only when `COIN_API_KEY` is set.
+- [ ] `just test` and `uv run pre-commit run --all-files` pass.
+
+#### Release
+
+The image deploys automatically, but **compose changes don't**. On the server, after the merge:
 
 ```sh
 git pull
@@ -124,52 +190,111 @@ Check the request count against the CoinGecko plan in its dashboard after a day.
 
 ### 4. Add time_grid and the price series query
 
-**Goal:** [Price series](home-screen-analysis.md#price-series-prices-as-of-a-time-grid).
+Branch `home/4-price-series` · depends on step 2 · design: `api/docs/home-screen-analysis.md`, section "Price
+series: prices as of a time grid"
 
-- `vce/utils.py`: `time_grid`.
-- `CoinPriceRepository.series`, and its fake.
+#### Goal
+
+The chart and the sparklines can read each coin's price **as of** each point of a time grid: its newest
+sample at or before the point. Gaps carry the last price forward, the first point uses the last price before
+the range, and the last point (`now`) equals `latest()`. Each point is one primary-key lookup, so the cost
+never grows with the history.
+
+#### Scope
+
+- `api/vce/utils.py`: `time_grid(start, end, step)`: whole multiples of `step` in UTC from `start`, then `end`.
+- `CoinPriceRepository.series(coin_ids, grid)` (`unnest` + `JOIN LATERAL`), and its fake.
 - **Tests:**
-  - `tests/test_utils.py`: alignment to whole steps, a start exactly on a step, `now` as the last point.
-  - `tests/coins/test_repository.py` (`db`): the five `series` tests from the design.
+  - `api/tests/test_utils.py`: alignment to whole steps, a start exactly on a step, `end` as the last point.
+  - `api/tests/coins/test_repository.py` (`db`): the five `series` tests from the design.
 
-**Done when:** all tests pass.
+Out of scope: `ChartRange` (phase 2) and the services that call `series` (step 7).
 
-**Release:** no behaviour change. Nothing calls `series` until step 7.
+#### Acceptance
+
+- [ ] `time_grid` matches the design's run-through table (e.g. `1H` with `now = 10:07:30` gives 13 points,
+  from 09:10 to 10:05, then 10:07:30).
+- [ ] `series` carries the previous price over a step without a sample, uses a sample from before the first
+  point, leaves out points before a coin's first sample, and its last point equals `latest()`.
+- [ ] `just test` and `uv run pre-commit run --all-files` pass.
+
+#### Release
+
+No behaviour change. Nothing calls `series` until step 7.
 
 ### 5. Add the watchlist domain and tables
 
-**Goal:** the storage half of the `watchlist` package: everything but the services and routes.
+Branch `home/5-watchlist-storage` · depends on step 2 · design: `api/docs/home-screen-analysis.md`, sections
+"Watchlist (new): `watchlist` and `watchlist_item`" and "Domain classes" (`watchlist/domain.py`)
 
-- **Migration `0011`:** `watchlist` and `watchlist_item`.
-- `watchlist/domain.py` (`Watchlist`, `WatchlistItem`), `exceptions.py`, `orm.py`, `repository.py`
-  (`get`, `add`, `lock`), the mappers in `vce/orm.py`, `uow.watchlists`, and the fakes.
+#### Goal
+
+The storage half of the `watchlist` package: a user's watched coins in display order, with the rules (each
+coin once, positions always 0..n-1, idempotent add and remove, reorder only with exactly the watched coins)
+in the domain class, and persisted through SQLAlchemy without change-tracking of our own.
+
+#### Scope
+
+- **Migration `0011`:** `watchlist` (one row per user) and `watchlist_item` (`position`, primary key
+  `(user_id, coin_id)`).
+- `api/vce/watchlist/`: `domain.py` (`Watchlist`, `WatchlistItem`), `exceptions.py` (`WatchlistOrderMismatch`),
+  `orm.py`, `repository.py` (`get`, `add`, `lock`).
+- The mappers in `api/vce/orm.py` (`items` relationship, `order_by=position`, `lazy="raise"`),
+  `uow.watchlists`, and the fakes.
 - **Tests:**
-  - `tests/watchlist/test_domain.py`: add (idempotent, appends), remove (idempotent, closes the gap), reorder
-    (and every kind of `WatchlistOrderMismatch`), `default`.
-  - `tests/watchlist/test_repository.py` (`db`): a watchlist and its items round-trip in order; add, remove and
-    reorder persist through the relationship; deleting a user deletes their watchlist.
+  - `api/tests/watchlist/test_domain.py`: add (idempotent, appends), remove (idempotent, closes the gap),
+    reorder (and every kind of `WatchlistOrderMismatch`: missing, extra, repeated), `default`.
+  - `api/tests/watchlist/test_repository.py` (`db`): a watchlist and its items round-trip in order; add, remove
+    and reorder persist through the relationship; deleting a user deletes their watchlist.
 
-**Done when:** all tests pass and `alembic check` finds no differences.
+Out of scope: sign-up (step 6), services and routes (step 7).
 
-**Release:** the migration creates two empty tables. No behaviour change.
+#### Acceptance
+
+- [ ] The domain rules hold in plain unit tests, without a database.
+- [ ] Add, remove and reorder persist correctly through the relationship in the `db` tests.
+- [ ] `just test` passes, and `alembic check` finds no differences.
+- [ ] `uv run pre-commit run --all-files` passes.
+
+#### Release
+
+The migration creates two empty tables. No behaviour change.
 
 ### 6. Give every new user the default watchlist
 
-**Goal:** [Sign-up](home-screen-analysis.md#sign-up-every-user-starts-with-a-wallet-and-a-watchlist), for the
-watchlist. The wallet and the grant come in phase 2.
+Branch `home/6-default-watchlist` · depends on step 5 · design: `api/docs/home-screen-analysis.md`, section
+"Sign-up: every user starts with a wallet and a watchlist"
 
-- `auth/services.py`: `_add_new_account(user, uow)` adds the user and `Watchlist.default(...)`.
+#### Goal
+
+No user exists without a watchlist: every sign-up, by password or by a first GitHub login, creates the user and
+the default watchlist (Bitcoin, Ethereum) in one transaction. The wallet and the sign-up cash come in phase 2.
+
+#### Scope
+
+- `api/vce/auth/services.py`: `_add_new_account(user, uow)` adds the user and
+  `Watchlist.default(user.id, await uow.coins.existing_ids(DEFAULT_WATCHLIST_COIN_IDS))`.
   `register_with_password` and `_register_github_user` call it instead of `uow.users.add`.
-- `settings.py`: `DEFAULT_WATCHLIST_COIN_IDS = ("bitcoin", "ethereum")`.
-- **Tests** (`tests/auth/`):
+- `api/vce/settings.py`: `DEFAULT_WATCHLIST_COIN_IDS = ("bitcoin", "ethereum")`.
+- **Tests** (`api/tests/auth/`):
   - password sign-up and GitHub sign-up each create the default watchlist;
   - a default coin missing from the catalogue is skipped;
   - a sign-up that fails the unique constraint leaves no watchlist behind.
 
-**Done when:** all tests pass.
+Out of scope: the wallet and the grant (phase 2); data migrations for existing users (the databases are
+recreated instead).
 
-**Release:** this is where the databases are recreated, because users created before this step have no
-watchlist, and step 7 expects every user to have one. **Both steps below delete all data and can't be undone.**
+#### Acceptance
+
+- [ ] A new password user and a new GitHub user each have a watchlist with Bitcoin and Ethereum.
+- [ ] With Ethereum missing from `coin`, a new user's watchlist has only Bitcoin.
+- [ ] A failed sign-up leaves neither a user nor a watchlist.
+- [ ] `just test` and `uv run pre-commit run --all-files` pass.
+
+#### Release
+
+This is where the databases are recreated, because users created before this step have no watchlist, and step
+7 expects every user to have one. **Both steps below delete all data and can't be undone.**
 
 - **Dev**, on your machine, after merging:
 
@@ -185,30 +310,49 @@ watchlist, and step 7 expects every user to have one. **Both steps below delete 
 
 ### 7. Add the /watchlist endpoints
 
-**Goal:** the use-case half of the `watchlist` package.
+Branch `home/7-watchlist-endpoints` · depends on steps 4 and 6 · design: `api/docs/home-screen-analysis.md`,
+sections "Endpoints", "One source for every 24 h change" and "Domain classes" (`watchlist/domain.py`)
 
-- `watchlist/services.py`: `get_watchlist`, `add_coin`, `remove_coin`, `reorder`.
+#### Goal
+
+A logged-in user can read their watchlist with each coin's current price, 24 h change and 24 h sparkline,
+and can add, remove and reorder coins. Phase 1 ends here: the endpoints are ready for the web app's watchlist,
+which is planned separately.
+
+#### Scope
+
+- `api/vce/watchlist/services.py`: `get_watchlist`, `add_coin`, `remove_coin`, `reorder`.
   - `get_watchlist` reads `latest`, `latest(at=now − 24h)` and `series(ids, time_grid(now − 24h, now, 1h))`.
   - Edits lock the watchlist row first.
-- `watchlist/schemas.py` (`WatchlistEntry`, `WatchlistOrder`) and `watchlist/router.py` with prefix
-  `/watchlist`, following the `fastapi-router` skill.
-- Routes:
-  - `GET /watchlist`;
-  - `PUT /watchlist/{coin_id}` (204, 404 for an unknown coin);
-  - `DELETE /watchlist/{coin_id}` (204);
-  - `PUT /watchlist` (204, 409 for a different set of coins).
-
-  All of them need `CurrentUser`.
+- `api/vce/watchlist/schemas.py` (`WatchlistEntry`, `WatchlistOrder`) and `router.py` with prefix
+  `/watchlist`, following the `fastapi-router` skill; included in `api/vce/app.py`.
+- Routes, all needing `CurrentUser`:
+  - `GET /watchlist`: `[{ coin, price, price_at, change_24h_percent, sparkline }]` in position order;
+  - `PUT /watchlist/{coin_id}`: 204, 404 for a coin not in the catalogue;
+  - `DELETE /watchlist/{coin_id}`: 204;
+  - `PUT /watchlist`: 204, 409 when the body isn't exactly the watched coins.
 - **Tests:**
-  - `tests/watchlist/test_services.py`: prices, a `null` 24 h change without a price 24 h old, a coin with no
-    price yet, idempotent add and remove, the reorder mismatch.
-  - `tests/watchlist/test_router.py`: 401 without a token, the status codes above, the response shape
+  - `api/tests/watchlist/test_services.py`: prices; a `null` 24 h change without a price 24 h old; a coin with
+    no price yet; idempotent add and remove; the reorder mismatch.
+  - `api/tests/watchlist/test_router.py`: 401 without a token, the status codes above, the response shape
     (decimals as strings).
 
-**Done when:** all tests pass. Against the dev stack, the Swagger UI (`localhost:8000/docs`) shows a new
-user's watchlist with Bitcoin and Ethereum, prices, 24 h change and sparkline.
+Out of scope: the web app's watchlist UI.
 
-**Release:** new endpoints only. Nothing in the web app calls them yet.
+#### Acceptance
+
+- [ ] Against the dev stack, the Swagger UI (`localhost:8000/docs`) shows a new user's watchlist with Bitcoin and
+  Ethereum, each with a price, `price_at`, 24 h change and sparkline.
+- [ ] Adding a coin twice or removing an unwatched coin answers 204 and changes nothing.
+- [ ] Adding a coin outside the catalogue answers 404. A reorder that misses, adds or repeats a coin answers
+  409.
+- [ ] Without a token every route answers 401.
+- [ ] A coin without a price 24 h old has `change_24h_percent: null`, not a shorter change.
+- [ ] `just test` and `uv run pre-commit run --all-files` pass.
+
+#### Release
+
+New endpoints only. Nothing in the web app calls them yet.
 
 ## Release plan
 
