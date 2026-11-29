@@ -1483,12 +1483,12 @@ The tests use a database of their own, next to the dev one, on the same server: 
 - **Safety guard.** The fixture drops the database, so it refuses to run unless the database name ends in
   `_test`. A mistyped `TEST_DATABASE_URL` can't wipe the dev database.
 - **The `db` container must be running.** If it isn't reachable, the fixture stops the run with a hint to
-  start it. `just test` starts it first:
+  start it (`just rundev`, or `docker compose … up -d db`). `just test` only runs pytest; it doesn't start the
+  container, so a test run never touches the dev containers:
 
   ```
-  # Run the backend tests; starts the dev db container, which also hosts the test database.
+  # Run the backend tests. The db tests need the dev db container running: it hosts the test database (vce_test).
   test *args:
-      @docker compose {{dev_compose}} up -d db
       @cd api && uv run pytest {{args}}
   ```
 

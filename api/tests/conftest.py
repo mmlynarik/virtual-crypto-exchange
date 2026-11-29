@@ -70,8 +70,8 @@ def migrated_database_url() -> str:
     except OSError as e:
         pytest.exit(
             f"Can't reach the test database server at {url.host}:{url.port} ({e}). It runs on the dev db "
-            "container: start it with `just test`, or `docker compose --env-file .env.dev -f "
-            "docker-compose-dev.yaml up -d db`. Tests that don't need it: pytest -m 'not db'"
+            "container: start it with `docker compose --env-file .env.dev -f docker-compose-dev.yaml up -d db` "
+            "(or `just rundev`). Tests that don't need it: pytest -m 'not db'"
         )
 
     rendered = url.render_as_string(hide_password=False)

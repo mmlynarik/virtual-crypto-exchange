@@ -21,7 +21,7 @@ migrate:
     @echo "Running migrations..."
     @cd api && uv run --env-file ../api/.env alembic upgrade head
 
-# Run the backend tests; starts the dev db container, which also hosts the test database (vce_test).
+# Run the backend tests. The db tests need the dev db container running: it hosts the test database (vce_test).
 test *args:
     @cd api && uv run pytest {{args}}
 

@@ -55,5 +55,5 @@ exclude = ["^notebooks/", "migrations/"]
 
 [tool.pytest.ini_options]
 markers = [
-    "db: needs the Postgres test database on the dev db container (`just test` starts it; skip with -m 'not db')",
+    "db: needs the Postgres test database on the running dev db container (skip with -m 'not db')",
 ]
