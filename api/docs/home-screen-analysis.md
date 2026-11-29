@@ -1031,7 +1031,12 @@ async def get_markets(
         batch = ids[start : start + MARKETS_PAGE_SIZE]
         res = await coin_client.get(
             "/coins/markets",
-            params={"ids": ",".join(batch), "vs_currency": vs_currency, "per_page": MARKETS_PAGE_SIZE},
+            params={
+                "ids": ",".join(batch),
+                "vs_currency": vs_currency,
+                "per_page": MARKETS_PAGE_SIZE,
+                "page": 1,  # a batch never has more ids than fit on one page, so page 1 holds all of them
+            },
         )
         res.raise_for_status()
         items = json.loads(res.text, parse_float=Decimal)  # Decimal straight from the JSON text, no float
@@ -1039,6 +1044,10 @@ async def get_markets(
     return markets
 ```
 
+- **Paging is by batches of ids, not by `page`.** `ids` limits the result to the listed coins, one row each,
+  and `per_page` caps it (CoinGecko's default is 100, the cause of today's cut-off). A batch never has more
+  ids than `per_page`, so page 1 holds the whole answer: 20 coins take one request, 600 would take three.
+  Paging through one long id list instead would repeat every id in every request's URL.
 - **One parse, two uses.** `sync_coins` upserts `m.coin` and appends `m.price` from the same response.
 - **`price` is `None` rather than the coin skipped.** A coin without a current price is still a valid
   catalogue entry. Only its price sample is left out.
