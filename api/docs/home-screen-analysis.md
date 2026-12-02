@@ -1279,6 +1279,8 @@ class CoinPriceRepository:
     async def series(self, coin_ids: Sequence[str], grid: Sequence[datetime]) -> dict[str, list[CoinPrice]]:
         """Each coin's price as of each grid point: its newest sample at or before the point, in grid order. A
         point before the coin's first sample is left out. The returned CoinPrice.ts is the grid point."""
+        if not coin_ids or not grid:
+            return {}
         coin = func.unnest(literal(list(coin_ids), ARRAY(String))).table_valued("id").render_derived(name="coin")
         point = (
             func.unnest(literal(list(grid), ARRAY(DateTime(timezone=True))))
@@ -1300,13 +1302,17 @@ class CoinPriceRepository:
         prices: dict[str, list[CoinPrice]] = defaultdict(list)
         for row in await self.session.execute(stmt):  # ordered by coin, then point
             prices[row.coin_id].append(CoinPrice(coin_id=row.coin_id, ts=row.ts, price=row.price))
-        return prices
+        return dict(prices)
 ```
 
 - **`latest` and `series` were compiled against SQLAlchemy 2.0.40**, the version in `uv.lock`. They produce
   the queries shown under [Data model](#data-model) and
   [Price series](#price-series-prices-as-of-a-time-grid). `ARRAY` is
   `sqlalchemy.dialects.postgresql.ARRAY`.
+- **`series` was checked with `EXPLAIN`** on the dev database. With so few rows Postgres picks a sequential
+  scan, which is cheaper at that size. With `enable_seqscan = off`, which shows the plan a large table gets,
+  each lookup is `Index Scan Backward using coin_price_pkey` under `Limit`, with both `coin_id` and `ts <= t`
+  as index conditions.
 - **`series` builds its `CoinPrice` objects itself** instead of loading mapped rows, because each `ts` is a
   grid point, not a stored sample. The objects aren't tracked by the session, and nothing writes them back.
 - **`insert` is `sqlalchemy.dialects.postgresql.insert`**, for `ON CONFLICT`. Both writes use Core, not

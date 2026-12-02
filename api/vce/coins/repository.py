@@ -1,8 +1,9 @@
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 
-from sqlalchemy import select, true
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import DateTime, String, func, literal, select, true
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -83,3 +84,36 @@ class CoinPriceRepository:
         )
         result = await self.session.execute(stmt)
         return {p.coin_id: p for p in result.scalars()}
+
+    async def series(self, coin_ids: Sequence[str], grid: Sequence[datetime]) -> dict[str, list[CoinPrice]]:
+        """Each coin's price as of each grid point: its newest price at or before the point, in grid order. A
+        point before the coin's first price is left out, and so is a coin with none. The returned
+        CoinPrice.ts is the grid point, not the price's own time. Both lists travel as one array parameter
+        each, and a LATERAL primary-key lookup runs per coin and point."""
+        if not coin_ids or not grid:
+            return {}
+        coin = (
+            func.unnest(literal(list(coin_ids), ARRAY(String))).table_valued("id").render_derived(name="coin")
+        )
+        point = (
+            func.unnest(literal(list(grid), ARRAY(DateTime(timezone=True))))
+            .table_valued("t")
+            .render_derived(name="point")
+        )
+        as_of = (
+            select(coin_price_table.c.price)
+            .where(coin_price_table.c.coin_id == coin.c.id, coin_price_table.c.ts <= point.c.t)
+            .order_by(coin_price_table.c.ts.desc())
+            .limit(1)
+            .lateral("as_of")
+        )
+        stmt = (
+            select(coin.c.id.label("coin_id"), point.c.t.label("ts"), as_of.c.price)
+            .select_from(coin.join(point, true()).join(as_of, true()))
+            .order_by(coin.c.id, point.c.t)
+        )
+        # Built here, not loaded as mapped rows: each ts is a grid point, and nothing writes these back
+        prices: dict[str, list[CoinPrice]] = defaultdict(list)
+        for row in await self.session.execute(stmt):
+            prices[row.coin_id].append(CoinPrice(coin_id=row.coin_id, ts=row.ts, price=row.price))
+        return dict(prices)

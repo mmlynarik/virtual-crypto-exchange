@@ -151,3 +151,86 @@ async def test_an_older_price_added_later_does_not_become_the_latest(uow: SqlAlc
 async def test_latest_of_no_coins_is_empty(uow: SqlAlchemyUnitOfWork):
     async with uow:
         assert await uow.coin_prices.latest([]) == {}
+
+
+# The design's worked example: Bitcoin samples at 09:52, 10:01 and 10:06, one Ethereum sample at 10:02
+GRID = [T0 - timedelta(minutes=5), T0, T0 + timedelta(minutes=5), T0 + timedelta(minutes=7, seconds=30)]
+
+
+async def add_worked_example(uow: SqlAlchemyUnitOfWork) -> None:
+    await add_coins(uow, "bitcoin", "ethereum")
+    await add_prices(
+        uow,
+        price("bitcoin", -8, "100"),
+        price("bitcoin", 1, "101"),
+        price("bitcoin", 6, "102"),
+        price("ethereum", 2, "50"),
+    )
+
+
+async def read_series(uow: SqlAlchemyUnitOfWork) -> dict[str, list[tuple[datetime, Decimal]]]:
+    async with uow:
+        series = await uow.coin_prices.series(["bitcoin", "ethereum"], GRID)
+    return {id: [(p.ts, p.price) for p in prices] for id, prices in series.items()}
+
+
+async def test_series_returns_each_coins_price_as_of_each_grid_point(uow: SqlAlchemyUnitOfWork):
+    await add_worked_example(uow)
+
+    series = await read_series(uow)
+
+    # Each ts is the grid point, not the sample's own time
+    assert series == {
+        "bitcoin": [
+            (GRID[0], Decimal(100)),
+            (GRID[1], Decimal(100)),
+            (GRID[2], Decimal(101)),
+            (GRID[3], Decimal(102)),
+        ],
+        "ethereum": [(GRID[2], Decimal(50)), (GRID[3], Decimal(50))],
+    }
+
+
+async def test_series_carries_the_previous_price_over_a_step_without_a_sample(uow: SqlAlchemyUnitOfWork):
+    await add_worked_example(uow)
+
+    series = await read_series(uow)
+
+    # No Bitcoin sample between 09:55 and 10:00
+    assert series["bitcoin"][1] == (T0, Decimal(100))
+
+
+async def test_series_first_point_uses_a_sample_from_before_the_grid(uow: SqlAlchemyUnitOfWork):
+    await add_worked_example(uow)
+
+    series = await read_series(uow)
+
+    # The 09:52 sample is before the grid's first point, 09:55
+    assert series["bitcoin"][0] == (GRID[0], Decimal(100))
+
+
+async def test_series_leaves_out_points_before_a_coins_first_sample(uow: SqlAlchemyUnitOfWork):
+    await add_worked_example(uow)
+
+    series = await read_series(uow)
+
+    assert [ts for ts, _ in series["ethereum"]] == GRID[2:]
+
+
+async def test_series_last_point_equals_latest(uow: SqlAlchemyUnitOfWork):
+    await add_worked_example(uow)
+
+    series = await read_series(uow)
+    async with uow:
+        latest = await uow.coin_prices.latest(["bitcoin", "ethereum"], at=GRID[-1])
+
+    assert {id: prices[-1][1] for id, prices in series.items()} == {id: p.price for id, p in latest.items()}
+
+
+async def test_series_leaves_out_a_coin_without_prices_and_answers_empty_input(uow: SqlAlchemyUnitOfWork):
+    await add_worked_example(uow)
+
+    async with uow:
+        assert set(await uow.coin_prices.series(["bitcoin", "dogecoin"], GRID)) == {"bitcoin"}
+        assert await uow.coin_prices.series([], GRID) == {}
+        assert await uow.coin_prices.series(["bitcoin"], []) == {}

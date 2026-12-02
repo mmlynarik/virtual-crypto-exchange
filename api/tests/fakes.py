@@ -196,6 +196,14 @@ class InMemoryCoinPriceRepo:
                 newest[price.coin_id] = price
         return newest
 
+    async def series(self, coin_ids: Sequence[str], grid: Sequence[datetime]) -> dict[str, list[CoinPrice]]:
+        """The latest price as of each point, with ts set to the point, as the repository's LATERAL query."""
+        series: dict[str, list[CoinPrice]] = {}
+        for t in grid:
+            for coin_id, price in (await self.latest(coin_ids, at=t)).items():
+                series.setdefault(coin_id, []).append(CoinPrice(coin_id=coin_id, ts=t, price=price.price))
+        return series
+
 
 # The repositories with their attributes, and the rows with their fields
 type _Snapshot = tuple[list[tuple[Any, dict[str, Any]]], list[tuple[Any, dict[str, Any]]]]
