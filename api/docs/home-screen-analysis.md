@@ -1363,17 +1363,17 @@ upsert coin, append coin_price ─ DB ─▶  read coin + coin_price
 **Script** (`vce/scripts/sync.py`, next to `migrate.py`):
 
 ```python
-"""`vce-sync`: keep coin prices fresh. Runs forever, one refresh per tick, in a container of its own."""
+"""`vce-sync`: keep coin prices fresh. Runs forever, one sync per interval, in a container of its own."""
 
 import asyncio
 import logging
 
-from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from vce.coins.coingecko import new_coingecko_client
 from vce.coins.services import sync_coins
 from vce.orm import start_orm_mappers
-from vce.settings import BACKEND_DB_URL, COIN_API_URL, COIN_SYNC_INTERVAL_SECONDS
+from vce.settings import BACKEND_DB_URL, COIN_SYNC_INTERVAL_SECONDS
 from vce.uow import SqlAlchemyUnitOfWork
 from vce.utils import get_logger
 
@@ -1384,14 +1384,16 @@ async def run() -> None:
     start_orm_mappers()
     engine = create_async_engine(BACKEND_DB_URL)
     sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+    LOGGER.info("Syncing coin prices every %d s", COIN_SYNC_INTERVAL_SECONDS)
     try:
-        async with AsyncClient(base_url=COIN_API_URL) as coin_client:
+        async with new_coingecko_client() as coin_client:
             while True:
                 try:
                     await sync_coins(SqlAlchemyUnitOfWork(sessionmaker), coin_client)
                 except Exception:
-                    # CoinGecko down, rate-limited, or the DB not migrated yet: try again next tick
+                    # CoinGecko down or rate-limited, or the database not migrated yet: retry on the next run
                     LOGGER.exception("Price sync failed")
+                # Measured from the end of a run, so runs never overlap however slow CoinGecko is
                 await asyncio.sleep(COIN_SYNC_INTERVAL_SECONDS)
     finally:
         await engine.dispose()
@@ -1404,12 +1406,12 @@ def main() -> None:
 
 - **It reuses the API's code paths.** The `sync_coins` service (see
   [Changes to the `coins` package](#changes-to-the-coins-package)), the unit of work and the ORM mappers, so
-  the sync has no database code of its own. It builds the engine and the CoinGecko client the way the `lifespan`
-  in `app.py` does.
+  the sync has no database code of its own. It builds the engine the way the `lifespan` in `app.py` does,
+  and the CoinGecko client with `new_coingecko_client()` from `coingecko.py`, which adds the API key header.
 - **One failed tick doesn't stop the process.** The exception is logged and the next tick retries. This also
   covers the first ticks after a fresh deploy, before `api` has run the migrations.
-- **Stopping is safe.** `docker stop` sends SIGTERM, which ends the process at once. Each tick writes in one
-  transaction, so an interrupted tick rolls back and leaves no half-written prices.
+- **Stopping is safe.** `docker stop` sends SIGTERM, which ends the process at once (see `init: true` below).
+  Each tick writes in one transaction, so an interrupted tick rolls back and leaves no half-written prices.
 - **The interval is measured from the end of a tick**, so ticks never overlap even if CoinGecko is slow.
 
 **Entry point** (`pyproject.toml`):
@@ -1420,7 +1422,8 @@ vce-migrate = "vce.scripts.migrate:main"
 vce-sync = "vce.scripts.sync:main"
 ```
 
-**Setting** (`settings.py`): `COIN_SYNC_INTERVAL_SECONDS = int(os.getenv("COIN_SYNC_INTERVAL_SECONDS", 300))`.
+**Settings** (`settings.py`): `COIN_SYNC_INTERVAL_SECONDS` (default 300) and `COIN_API_KEY` (optional; an empty
+value counts as unset).
 
 **Compose service** (dev and prod), the same image as `api` with a different command:
 
@@ -1431,11 +1434,13 @@ vce-sync = "vce.scripts.sync:main"
       dockerfile: Dockerfile.dev
     container_name: sync
     command: ["vce-sync"]
+    init: true
     environment:
       - BACKEND_DB_USER=postgres
       - BACKEND_DB_PASSWORD=postgres
       - BACKEND_DB_HOST=db
       - BACKEND_DB_NAME=postgres
+      - COIN_API_KEY=${COIN_API_KEY:-}
     depends_on:
       - db
       - api                     # api runs the migrations on start
@@ -1447,8 +1452,13 @@ vce-sync = "vce.scripts.sync:main"
 ```
 
 The image needs no change: `uv sync` installs the `vce-sync` entry point into the venv, which is on `PATH`,
-and `command:` replaces the `CMD` (migrate + start the API), so `vce-sync` runs as PID 1 and receives
-`docker stop`'s SIGTERM.
+and `command:` replaces the `CMD` (migrate + start the API).
+
+**`init: true`:** Docker's small init process runs as PID 1 and passes `docker stop`'s SIGTERM on to `vce-sync`.
+Without it, `vce-sync` would be PID 1 itself, and Linux ignores a signal sent to PID 1 unless the process
+handles it, which `vce-sync` doesn't. `docker stop` would then wait 10 seconds and kill it (checked: exit code
+137 without `init`, a stop in 0.2 s with it). Handling SIGTERM in the code would also work, but needs more
+code for the same result.
 
 **Why its own container:**
 
@@ -1459,7 +1469,7 @@ and `command:` replaces the `CMD` (migrate + start the API), so `vce-sync` runs 
 
 **Rate limits:** the docs read for this analysis don't state the Demo plan's per-minute limit. Each successful
 call uses one credit from the monthly quota. One call per tick is about 9k calls a month at 5 minutes, or 43k
-at 1 minute. Check against the plan in the CoinGecko dashboard. Add an optional `COIN_API_KEY` setting, sent as
+at 1 minute. Check against the plan in the CoinGecko dashboard. The optional `COIN_API_KEY` setting is sent as
 the `x-cg-demo-api-key` header.
 
 ## Prerequisites and risks

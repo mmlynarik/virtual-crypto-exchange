@@ -1,6 +1,6 @@
 # Plan: Home screen, phase 1 (market data and watchlist)
 
-Status: **in progress**. Steps 1 and 2 are done; the table below tracks each step.
+Status: **in progress**. Steps 1, 2 and 3 are done; the table below tracks each step.
 
 Phase 1 of [home-screen-analysis.md](home-screen-analysis.md), which holds the design. This file only orders the
 work. Phase 1 is backend only: it ends at tested endpoints (`GET /coins`, `GET /coins/{id}`, the `/watchlist`
@@ -27,7 +27,7 @@ routes) and a running sync process.
 | --- | --- | --- | --- | --- | --- |
 | 1 | Step 1 · Database tests against Postgres | `home/1-test-db` | — | — | done |
 | 2 | Step 2 · Coin catalogue and price history | `home/2-coin-catalogue` | 1 | — | done |
-| 3 | Step 3 · Price sync process | `home/3-sync-process` | 2 | **Yes:** start `sync` on the server | — |
+| 3 | Step 3 · Price sync process | `home/3-sync-process` | 2 | **Yes:** start `sync` on the server | done |
 | 4 | Step 4 · Price series | `home/4-price-series` | 2 | — | — |
 | 5 | Step 5 · Watchlist domain and tables | `home/5-watchlist-storage` | 2 | — | — |
 | 6 | Step 6 · Default watchlist at sign-up | `home/6-default-watchlist` | 5 | **Yes:** recreate the prod database | — |
@@ -198,18 +198,21 @@ every 5 minutes, in dev and in prod. A CoinGecko outage never stops it, and neve
   mid-run leaves nothing half-written.
 - **The interval is measured from the end of a run**, so runs never overlap.
 - **An optional `COIN_API_KEY`**, sent as the `x-cg-demo-api-key` header when it's set.
+- **`init: true` on the `sync` service**, so `docker stop` ends it at once. As PID 1 without a SIGTERM
+  handler, it would ignore the signal and be killed after 10 seconds.
 
 #### Scope
 
 - **Script:** `api/vce/scripts/sync.py` (`run()` loop, `main()`), and the `vce-sync` entry point in
   `api/pyproject.toml`.
+- **CoinGecko client:** `new_coingecko_client()` in `api/vce/coins/coingecko.py`, adding the API key header.
 - **Settings:** `COIN_SYNC_INTERVAL_SECONDS` (default 300) and the optional `COIN_API_KEY` in
   `api/vce/settings.py`; `COIN_API_KEY` in `.env.example`, commented as optional.
 - **Compose:**
   - Dev: a `sync` service in `docker-compose-dev.yaml`, bind-mounting `./api/vce` like `api`.
   - Prod: a `sync` service in `docker-compose-prod.yaml` on `vce-api:prod`, with the Watchtower label so new
     images restart it too.
-- **Docs:** the `sync` service in the `README.md` service tables.
+- **Docs:** the `sync` service in `README.md` and `api/README.md`.
 - Out of scope: monitoring or alerting beyond the container logs.
 
 #### Acceptance
