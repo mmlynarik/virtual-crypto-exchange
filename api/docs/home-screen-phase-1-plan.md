@@ -1,6 +1,6 @@
 # Plan: Home screen, phase 1 (market data and watchlist)
 
-Status: **in progress**. Steps 1, 2 and 3 are done; the table below tracks each step.
+Status: **in progress**. Steps 1 to 4 are done; the table below tracks each step.
 
 Phase 1 of [home-screen-analysis.md](home-screen-analysis.md), which holds the design. This file only orders the
 work. Phase 1 is backend only: it ends at tested endpoints (`GET /coins`, `GET /coins/{id}`, the `/watchlist`
@@ -28,7 +28,7 @@ routes) and a running sync process.
 | 1 | Step 1 · Database tests against Postgres | `home/1-test-db` | — | — | done |
 | 2 | Step 2 · Coin catalogue and price history | `home/2-coin-catalogue` | 1 | — | done |
 | 3 | Step 3 · Price sync process | `home/3-sync-process` | 2 | **Yes:** start `sync` on the server | done |
-| 4 | Step 4 · Price series | `home/4-price-series` | 2 | — | — |
+| 4 | Step 4 · Price series | `home/4-price-series` | 2 | — | done |
 | 5 | Step 5 · Watchlist domain and tables | `home/5-watchlist-storage` | 2 | — | — |
 | 6 | Step 6 · Default watchlist at sign-up | `home/6-default-watchlist` | 5 | **Yes:** recreate the prod database | — |
 | 7 | Step 7 · Watchlist endpoints | `home/7-watchlist-endpoints` | 4, 6 | — | — |

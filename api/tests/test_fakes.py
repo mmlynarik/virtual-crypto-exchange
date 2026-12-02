@@ -1,10 +1,13 @@
 """FakeUnitOfWork keeps the AbstractUnitOfWork rules, so service tests catch a missing commit."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 
 from tests.fakes import FakeUnitOfWork, password_user
+from vce.coins.domain import CoinPrice
 from vce.uow import UniqueViolation
 
 
@@ -92,3 +95,25 @@ def test_concurrent_commit_survives_the_blocks_rollback():
 
     asyncio.run(main())
     assert user.github_id == 99
+
+
+def test_fake_price_series_matches_the_repository():
+    t0 = datetime(2026, 11, 29, 10, 0, tzinfo=UTC)
+    uow = FakeUnitOfWork()
+    asyncio.run(
+        uow.coin_prices.add(
+            [
+                CoinPrice(coin_id="bitcoin", ts=t0 - timedelta(minutes=8), price=Decimal(100)),
+                CoinPrice(coin_id="bitcoin", ts=t0 + timedelta(minutes=1), price=Decimal(101)),
+                CoinPrice(coin_id="ethereum", ts=t0 + timedelta(minutes=2), price=Decimal(50)),
+            ]
+        )
+    )
+    grid = [t0 - timedelta(minutes=5), t0, t0 + timedelta(minutes=5)]
+
+    series = asyncio.run(uow.coin_prices.series(["bitcoin", "ethereum", "dogecoin"], grid))
+
+    assert {id: [(p.ts, p.price) for p in prices] for id, prices in series.items()} == {
+        "bitcoin": [(grid[0], Decimal(100)), (grid[1], Decimal(100)), (grid[2], Decimal(101))],
+        "ethereum": [(grid[2], Decimal(50))],
+    }
