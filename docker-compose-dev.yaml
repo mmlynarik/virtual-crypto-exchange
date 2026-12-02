@@ -36,6 +36,29 @@ services:
     networks:
       - caddy
 
+  # Same image as api, running vce-sync instead of the API. Restart it to pick up code changes (no reload)
+  sync:
+    build:
+      context: ./api
+      dockerfile: Dockerfile.dev
+    container_name: sync
+    command: ["vce-sync"]
+    init: true  # vce-sync sets no SIGTERM handler, so as PID 1 it would ignore docker stop until killed
+    environment:
+      - BACKEND_DB_USER=postgres
+      - BACKEND_DB_PASSWORD=postgres
+      - BACKEND_DB_HOST=db
+      - BACKEND_DB_NAME=postgres
+      - COIN_API_KEY=${COIN_API_KEY:-}
+    depends_on:
+      - db
+      - api  # api runs the migrations on start
+    restart: always
+    volumes:
+      - ./api/vce:/app/vce
+    networks:
+      - caddy
+
   web:
     build:
       context: ./web

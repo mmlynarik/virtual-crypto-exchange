@@ -27,6 +27,7 @@ dev = [
 [project.scripts]
 vce = "vce:main"
 vce-migrate = "vce.scripts.migrate:main"
+vce-sync = "vce.scripts.sync:main"
 
 [build-system]
 requires = ["hatchling"]

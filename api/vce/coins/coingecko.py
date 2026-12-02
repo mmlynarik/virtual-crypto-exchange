@@ -7,9 +7,10 @@ from typing import Any, Self
 from httpx import AsyncClient
 from pydantic.dataclasses import dataclass
 
-from vce.settings import VS_CURRENCY
+from vce.settings import COIN_API_KEY, COIN_API_URL, VS_CURRENCY
 
 MARKETS_PAGE_SIZE = 250
+API_KEY_HEADER = "x-cg-demo-api-key"
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,12 @@ class CoinSyncData:
             price=item["current_price"],
             price_ts=item["last_updated"],
         )
+
+
+def get_coingecko_client(api_key: str | None = COIN_API_KEY) -> AsyncClient:
+    """A client for CoinGecko's API, sending the Demo plan key when there is one. The caller closes it."""
+    headers = {API_KEY_HEADER: api_key} if api_key else {}
+    return AsyncClient(base_url=COIN_API_URL, headers=headers)
 
 
 async def get_markets(

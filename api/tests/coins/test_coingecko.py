@@ -8,7 +8,8 @@ import httpx
 import pytest
 
 from tests.fakes import coingecko_client, market_item
-from vce.coins.coingecko import MARKETS_PAGE_SIZE, get_markets
+from vce.coins.coingecko import API_KEY_HEADER, MARKETS_PAGE_SIZE, get_coingecko_client, get_markets
+from vce.settings import COIN_API_URL
 
 
 def test_get_markets_returns_catalogue_fields_and_price():
@@ -71,3 +72,12 @@ def test_error_response_raises():
 
     with pytest.raises(httpx.HTTPStatusError):
         asyncio.run(get_markets(client, ["bitcoin"]))
+
+
+def test_client_sends_the_api_key_only_when_one_is_set():
+    with_key = get_coingecko_client(api_key="demo-key")
+    without_key = get_coingecko_client(api_key=None)
+
+    assert with_key.headers[API_KEY_HEADER] == "demo-key"
+    assert API_KEY_HEADER not in without_key.headers
+    assert with_key.base_url == without_key.base_url == COIN_API_URL + "/"

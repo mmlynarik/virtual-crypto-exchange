@@ -34,6 +34,8 @@ just rundev --build
 
 The `api/vce` source directory is mounted into the container, so code changes are picked up by the auto-reload without a rebuild. Database migrations are applied automatically on every container start (`vce-migrate`).
 
+The `sync` container runs the same image with the `vce-sync` command (`vce/scripts/sync.py`): every `COIN_SYNC_INTERVAL_SECONDS` (default 300) it stores the catalogue coins and their prices from CoinGecko. It doesn't auto-reload, so restart it (`docker restart sync`) after changing the code it runs. `COIN_API_KEY`, when set, is sent as CoinGecko's Demo plan key.
+
 ## 4. Docker images
 The API has two Dockerfiles, both built with `api` as the build context:
 

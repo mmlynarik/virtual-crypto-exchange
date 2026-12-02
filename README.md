@@ -11,8 +11,8 @@ Live at [mmlynarik.com](https://mmlynarik.com).
 |---|---|
 | [api/](api/) | Backend: FastAPI on Python 3.14, async SQLAlchemy, PostgreSQL, Alembic migrations. See [api/README.md](api/README.md). |
 | [web/](web/) | Frontend: Next.js 15, React 19, Tailwind CSS 4. See [web/README.md](web/README.md). |
-| [docker-compose-dev.yaml](docker-compose-dev.yaml) | Local stack: `db`, `api`, `web` |
-| [docker-compose-prod.yaml](docker-compose-prod.yaml) | Server stack: `db`, `api`, `web`, `caddy` (HTTPS reverse proxy), `watchtower` (image auto-update) |
+| [docker-compose-dev.yaml](docker-compose-dev.yaml) | Local stack: `db`, `api`, `sync` (coin prices from CoinGecko), `web` |
+| [docker-compose-prod.yaml](docker-compose-prod.yaml) | Server stack: `db`, `api`, `sync`, `web`, `caddy` (HTTPS reverse proxy), `watchtower` (image auto-update) |
 | [justfile](justfile) | Shortcuts for running the stacks and migrations (`just` lists them) |
 | [.github/workflows/](.github/workflows/) | Build the production images and push them to Docker Hub |
 
@@ -102,7 +102,7 @@ Development happens on Linux (WSL works).
 Prerequisites: Docker, just, and `.env.dev` from step 2 above.
 
 ```sh
-just rundev            # start db, api and web in the foreground
+just rundev            # start db, api, sync and web in the foreground
 just rundev --build    # rebuild the images first, after changing dependencies
 ```
 
@@ -114,6 +114,9 @@ just rundev --build    # rebuild the images first, after changing dependencies
 | PostgreSQL | `localhost:5433`, user and password `postgres` |
 
 - `api/vce` is mounted into the `api` container, so backend changes reload without a rebuild.
+- The `sync` container stores the 20 catalogue coins' prices from CoinGecko every 5 minutes. The API only
+  reads them, and never calls CoinGecko. `api/vce` is mounted into it too, but it doesn't reload: restart it
+  (`docker restart sync`) after changing the code it runs. `COIN_API_KEY` in `.env.dev` is optional.
 - The `web` container runs a production build of Next.js. Rebuild it (`just rundev --build`) to see
   frontend changes.
 - For live reload of the frontend, run it outside Docker with `npm run dev` in `web/`. It needs
@@ -145,7 +148,8 @@ Prerequisites on the server: Docker, just, a clone of this repository, DNS for t
 [Caddyfile](Caddyfile) pointing at the server, and ports 80 and 443 open.
 
 1. Create `.env.prod` from [.env.example](.env.example) and fill in `JWT_SECRET_KEY`,
-   `GITHUB_CLIENT_SECRET` (of the prod OAuth app) and `BACKEND_DB_PASSWORD`.
+   `GITHUB_CLIENT_SECRET` (of the prod OAuth app) and `BACKEND_DB_PASSWORD`, and optionally
+   `COIN_API_KEY`.
 2. Start the stack:
 
    ```sh
@@ -154,5 +158,6 @@ Prerequisites on the server: Docker, just, a clone of this repository, DNS for t
 
 The stack doesn't build anything: it pulls `miromlynarik/vce-api:prod` and `miromlynarik/vce-web:prod`
 from Docker Hub. GitHub Actions builds and pushes these images on every push to `master` that changes
-`api/` or `web/`. Watchtower checks for new images every minute and restarts the `api` and `web`
-containers when there are. Caddy obtains HTTPS certificates and proxies the domain to `web`.
+`api/` or `web/`. Watchtower checks for new images every minute and restarts the `api`, `sync` and `web`
+containers when there are. `sync` runs the API's image with the `vce-sync` command. Watchtower only swaps
+images, so a change to the compose file needs `git pull` and `just runprod -d` on the server. Caddy obtains HTTPS certificates and proxies the domain to `web`.
