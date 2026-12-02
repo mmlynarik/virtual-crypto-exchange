@@ -1,10 +1,2 @@
-class InvalidCoinSymbol(Exception):
-    pass
-
-
-class CoinAlreadyExists(Exception):
-    pass
-
-
 class CoinNotFound(Exception):
-    pass
+    """The id isn't in the catalogue."""

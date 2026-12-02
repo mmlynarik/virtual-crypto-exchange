@@ -1,8 +1,9 @@
 """Fakes, constants and helpers shared by the test modules."""
 
 import copy
+import json
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Self
 
@@ -10,7 +11,7 @@ import httpx
 import jwt
 
 from vce.auth.domain import RefreshToken
-from vce.coins.domain import Coin
+from vce.coins.domain import Coin, CoinPrice
 from vce.settings import (
     JWT_ALGORITHM,
     JWT_AUDIENCE,
@@ -107,44 +108,93 @@ class InMemoryGithubUsersRepo(InMemoryUsersRepo):
         return next((u for u in self.users if u.github_id == github_id), None)
 
 
+def market_item(
+    id: str,
+    price: Any = 100.0,
+    last_updated: str | None = "2026-11-29T10:00:00.000Z",
+    name: str | None = None,
+    image: str | None = None,
+    max_supply: Any = None,
+) -> dict[str, Any]:
+    """One coin as CoinGecko's /coins/markets returns it, with the fields get_markets reads."""
+    return {
+        "id": id,
+        "symbol": id[:3],
+        "name": name or id.title(),
+        "image": image or f"https://coin-images.test/{id}.png",
+        "current_price": price,
+        "max_supply": max_supply,
+        "last_updated": last_updated,
+    }
+
+
+def coingecko_client(
+    markets: dict[str, dict[str, Any]], requests: list[httpx.Request] | None = None, status_code: int = 200
+) -> httpx.AsyncClient:
+    """CoinGecko's /coins/markets, answering with the items of markets (by id) that a request asks for.
+    Records the requests in requests. A status_code other than 200 answers every request with that error."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if requests is not None:
+            requests.append(request)
+        if request.url.path != "/coins/markets":
+            return httpx.Response(404)
+        if status_code != 200:
+            return httpx.Response(status_code, json={"status": {"error_message": "Rate limit exceeded"}})
+        ids = request.url.params["ids"].split(",")
+        return httpx.Response(200, text=json.dumps([markets[i] for i in ids if i in markets]))
+
+    return httpx.AsyncClient(base_url="https://coingecko.test", transport=httpx.MockTransport(handler))
+
+
 class InMemoryCoinRepo:
+    """Like CoinRepository: an upsert replaces a stored coin's catalogue fields, and lists sort by name."""
+
     def __init__(self):
         self.coins: dict[str, Coin] = {}
-
-    async def add(self, coin: Coin):
-        self.coins[coin.id] = coin
-
-    async def exists(self, symbol: str) -> bool:
-        return any(c.symbol == symbol for c in self.coins.values())
-
-    async def get_by_symbol(self, symbol: str) -> list[Coin]:
-        return [c for c in self.coins.values() if c.symbol == symbol]
 
     async def get_by_id(self, id: str) -> Coin | None:
         return self.coins.get(id)
 
-    async def list(self) -> list[Coin]:
-        return list(self.coins.values())
-
-    async def delete(self, id: str):
-        del self.coins[id]
-
-    async def update_market_data(self, coins: Sequence[Coin]):
+    async def upsert(self, coins: Sequence[Coin]) -> None:
         for coin in coins:
-            stored = self.coins[coin.id]
-            for field in MARKET_FIELDS:
+            stored = self.coins.get(coin.id)
+            if stored is None:
+                self.coins[coin.id] = coin
+                continue
+            for field in CATALOGUE_FIELDS:
                 setattr(stored, field, getattr(coin, field))
 
+    async def existing_ids(self, ids: Iterable[str]) -> list[str]:
+        return [id for id in ids if id in self.coins]
 
-# What CoinRepository.update_market_data updates: name and symbol stay
-MARKET_FIELDS = [
-    "current_price",
-    "market_cap",
-    "circulating_supply",
-    "total_supply",
-    "max_supply",
-    "last_updated",
-]
+    # Last: after it, `list` in this class's annotations would mean this method, not the builtin
+    async def list(self) -> list[Coin]:
+        return sorted(self.coins.values(), key=lambda c: c.name)
+
+
+# What CoinRepository.upsert updates on a stored coin
+CATALOGUE_FIELDS = ["name", "symbol", "image_url", "max_supply"]
+
+
+class InMemoryCoinPriceRepo:
+    """Like CoinPriceRepository: a price already stored for the same coin and time is skipped."""
+
+    def __init__(self):
+        self.prices: dict[tuple[str, datetime], CoinPrice] = {}
+
+    async def add(self, prices: Sequence[CoinPrice]) -> None:
+        for price in prices:
+            self.prices.setdefault((price.coin_id, price.ts), price)
+
+    async def latest(self, coin_ids: Sequence[str], at: datetime | None = None) -> dict[str, CoinPrice]:
+        newest: dict[str, CoinPrice] = {}
+        for price in self.prices.values():
+            if price.coin_id not in coin_ids or (at is not None and price.ts > at):
+                continue
+            if price.coin_id not in newest or price.ts > newest[price.coin_id].ts:
+                newest[price.coin_id] = price
+        return newest
 
 
 # The repositories with their attributes, and the rows with their fields
@@ -163,18 +213,21 @@ class FakeUnitOfWork(AbstractUnitOfWork):
     users: Any
     refresh_tokens: Any
     coins: Any
+    coin_prices: Any
 
     def __init__(
         self,
         users: Any = None,
         refresh_tokens: Any = None,
         coins: Any = None,
+        coin_prices: Any = None,
         failing_commits: int = 0,
         concurrent_write: Callable[[], None] | None = None,
     ):
         self.users = users if users is not None else InMemoryGithubUsersRepo()
         self.refresh_tokens = refresh_tokens if refresh_tokens is not None else FakeTokenRepo()
         self.coins = coins if coins is not None else InMemoryCoinRepo()
+        self.coin_prices = coin_prices if coin_prices is not None else InMemoryCoinPriceRepo()
         self.failing_commits = failing_commits
         self.concurrent_write = concurrent_write
         self.commits = 0
@@ -204,7 +257,7 @@ class FakeUnitOfWork(AbstractUnitOfWork):
         self._committed = self._snapshot()
 
     def _repos(self) -> list[Any]:
-        return [self.users, self.refresh_tokens, self.coins]
+        return [self.users, self.refresh_tokens, self.coins, self.coin_prices]
 
     def _snapshot(self) -> _Snapshot:
         """The repositories' attributes, with their lists and dicts of rows copied, and each row's fields."""

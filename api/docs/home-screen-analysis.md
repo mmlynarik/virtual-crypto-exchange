@@ -85,7 +85,7 @@ never disagree.
 
 | Field | Today | After |
 | --- | --- | --- |
-| `id`, `name`, `symbol` | ✓ | kept |
+| `id`, `name`, `symbol` | ✓ | kept; `name` and `symbol` become `NOT NULL`, since CoinGecko always sends them |
 | `image_url` | — | **added**, from `/coins/markets` |
 | `max_supply` | ✓ | kept: practically fixed, so it's catalogue data |
 | `current_price` | ✓ | **dropped**: the newest `coin_price.price` |
@@ -340,7 +340,7 @@ vce/
 │   ├── orm.py             coin (− market columns), coin_price
 │   ├── repository.py      CoinRepository, CoinPriceRepository (add, latest, series)
 │   ├── catalogue.py       CATALOGUE_COIN_IDS: the coins the exchange lists
-│   ├── coingecko.py       CoinMarket, get_markets (replaces get_coins_data, get_coin_ids_from_symbol)
+│   ├── coingecko.py       CoinSyncData, get_markets (replaces get_coins_data, get_coin_ids_from_symbol)
 │   ├── services.py        sync_coins (replaces refresh_coins, add_coins, delete_coin), get_catalogue, get_coin
 │   ├── exceptions.py      CoinNotFound (InvalidCoinSymbol, CoinAlreadyExists go)
 │   ├── schemas.py         CoinResponse (catalogue only); CoinCreate goes
@@ -1127,33 +1127,32 @@ class CoinPrice:
 MARKETS_PAGE_SIZE = 250  # CoinGecko's maximum per_page
 
 
-@dataclass(frozen=True, config=ConfigDict(arbitrary_types_allowed=True))  # pydantic.dataclasses
-class CoinMarket:
-    """One coin as CoinGecko's /coins/markets describes it: its catalogue data, and its current price unless
-    CoinGecko gave no price or no time for it."""
+@dataclass(frozen=True)  # pydantic.dataclasses
+class CoinSyncData:
+    """One coin as CoinGecko's /coins/markets describes it: its catalogue data and its current price. price and
+    price_ts are None when CoinGecko gave none."""
 
-    coin: Coin
-    price: CoinPrice | None
+    id: str
+    name: str
+    symbol: str
+    image_url: str | None
+    max_supply: Decimal | None
+    price: Decimal | None
+    price_ts: datetime | None
 
     @classmethod
     def from_json(cls, item: dict) -> Self:
-        coin = Coin(
-            id=item["id"], name=item["name"], symbol=item["symbol"],
-            image_url=item["image"], max_supply=item["max_supply"],
+        return cls(
+            id=item["id"], name=item["name"], symbol=item["symbol"], image_url=item["image"],
+            max_supply=item["max_supply"], price=item["current_price"], price_ts=item["last_updated"],
         )
-        if item["current_price"] is None or item["last_updated"] is None:
-            return cls(coin=coin, price=None)
-        price = CoinPrice(
-            coin_id=item["id"], ts=datetime.fromisoformat(item["last_updated"]), price=item["current_price"]
-        )
-        return cls(coin=coin, price=price)
 
 
 async def get_markets(
     coin_client: AsyncClient, ids: Sequence[str], vs_currency: str = VS_CURRENCY
-) -> list[CoinMarket]:
+) -> list[CoinSyncData]:
     """The coins CoinGecko knows among ids. An unknown id is simply missing from the result."""
-    markets = []
+    coins = []
     for start in range(0, len(ids), MARKETS_PAGE_SIZE):
         batch = ids[start : start + MARKETS_PAGE_SIZE]
         res = await coin_client.get(
@@ -1167,20 +1166,21 @@ async def get_markets(
         )
         res.raise_for_status()
         items = json.loads(res.text, parse_float=Decimal)  # Decimal straight from the JSON text, no float
-        markets += [CoinMarket.from_json(item) for item in items]
-    return markets
+        coins += [CoinSyncData.from_json(item) for item in items]
+    return coins
 ```
 
 - **Paging is by batches of ids, not by `page`.** `ids` limits the result to the listed coins, one row each,
   and `per_page` caps it (CoinGecko's default is 100, the cause of today's cut-off). A batch never has more
   ids than `per_page`, so page 1 holds the whole answer: 20 coins take one request, 600 would take three.
   Paging through one long id list instead would repeat every id in every request's URL.
-- **One parse, two uses.** `sync_coins` upserts `m.coin` and appends `m.price` from the same response.
+- **One parse, two uses.** `sync_coins` builds a `Coin` and a `CoinPrice` from the same `CoinSyncData`.
 - **`price` is `None` rather than the coin skipped.** A coin without a current price is still a valid
-  catalogue entry. Only its price sample is left out.
-- **`CoinMarket` is a pydantic dataclass,** as `AGENTS.md` asks for non-mapped classes.
-  `arbitrary_types_allowed` lets it hold the mapped `Coin` and `CoinPrice`, with their types checked. It
-  lives in `coingecko.py` because it describes CoinGecko's response, not a domain concept.
+  catalogue entry. Only its price sample is left out, by `sync_coins`.
+- **`CoinSyncData` is flat, with plain values only,** so the CoinGecko adapter doesn't depend on the domain
+  model. `sync_coins` maps it onto `Coin` and `CoinPrice`. It is a pydantic dataclass, as `AGENTS.md` asks
+  for non-mapped classes, and pydantic converts the JSON numbers to `Decimal` and the ISO times to `datetime`.
+  It lives in `coingecko.py` because it describes CoinGecko's response, not a domain concept.
 - **Prices are `Decimal` from the JSON text** (`parse_float=Decimal`), so no float rounding ever happens.
 - **`raise_for_status()`.** Today's code would parse an error response, e.g. a rate-limit message, as coin
   data. Now an error ends the run, and the sync loop logs it and retries.
@@ -1190,16 +1190,27 @@ async def get_markets(
 **Service** (`coins/services.py`):
 
 ```python
-async def sync_coins(uow: AbstractUnitOfWork, coin_client: AsyncClient) -> None:
-    """Bring the catalogue in line with CATALOGUE_COIN_IDS and append each coin's current price. CoinGecko is
-    asked first, outside the transaction, so no database connection is held while it answers."""
-    markets = await get_markets(coin_client, CATALOGUE_COIN_IDS)
-    missing = set(CATALOGUE_COIN_IDS) - {m.coin.id for m in markets}
+async def sync_coins(
+    uow: AbstractUnitOfWork, coin_client: AsyncClient, coin_ids: Sequence[str] = CATALOGUE_COIN_IDS
+) -> None:
+    """Bring the catalogue in line with coin_ids and append each coin's current price. CoinGecko is asked
+    first, outside the transaction, so no database connection is held while it answers."""
+    synced = await get_markets(coin_client, coin_ids)
+    missing = set(coin_ids) - {d.id for d in synced}
     if missing:
         LOGGER.warning("CoinGecko returned no data for %s", sorted(missing))
+    coins = [
+        Coin(id=d.id, name=d.name, symbol=d.symbol, image_url=d.image_url, max_supply=d.max_supply)
+        for d in synced
+    ]
+    prices = [
+        CoinPrice(coin_id=d.id, ts=d.price_ts, price=d.price)
+        for d in synced
+        if d.price is not None and d.price_ts is not None
+    ]
     async with uow:
-        await uow.coins.upsert([m.coin for m in markets])
-        await uow.coin_prices.add([m.price for m in markets if m.price is not None])
+        await uow.coins.upsert(coins)
+        await uow.coin_prices.add(prices)
         await uow.commit()
 
 
@@ -1214,6 +1225,8 @@ async def get_coin(id: str, uow: AbstractUnitOfWork) -> Coin:
   foreign key is always satisfied.
 - **No read before the CoinGecko call.** The list in the code says which coins to fetch, so the sync no
   longer reads ids from the database. That makes it one transaction instead of `refresh_coins`' two.
+- **`coin_ids` defaults to the catalogue**, so the sync process passes nothing; tests pass a short list.
+- **`get_catalogue` returns the coins sorted by name**, a stable order for the "add coin" picker.
 
 **Repositories** (`coins/repository.py`):
 

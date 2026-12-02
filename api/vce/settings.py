@@ -21,6 +21,9 @@ PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 128
 
 COIN_API_URL = "https://api.coingecko.com/api/v3"
+# Coin prices and amounts: Numeric(38, 18) fits 18 decimals (ETH's) and prices like 0.00001
+COIN_PRECISION = 38
+COIN_DECIMALS = 18
 
 GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID")
 GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET")

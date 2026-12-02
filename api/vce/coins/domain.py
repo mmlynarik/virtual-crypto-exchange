@@ -1,28 +1,28 @@
 from datetime import datetime
+from decimal import Decimal
 
 
 class Coin:
-    def __init__(
-        self,
-        id: str,
-        name: str,
-        symbol: str,
-        current_price: float | None,
-        market_cap: float | None,
-        circulating_supply: float | None,
-        total_supply: float | None,
-        max_supply: float | None,
-        last_updated: datetime | None,
-    ):
+    """A coin in the catalogue: what it is, never what it's worth. Its prices are CoinPrice rows."""
+
+    def __init__(self, id: str, name: str, symbol: str, image_url: str | None, max_supply: Decimal | None):
         self.id = id
         self.name = name
         self.symbol = symbol
-        self.current_price = current_price
-        self.market_cap = market_cap
-        self.circulating_supply = circulating_supply
-        self.total_supply = total_supply
+        self.image_url = image_url
         self.max_supply = max_supply
-        self.last_updated = last_updated
 
     def __repr__(self) -> str:
-        return f"Coin(id={self.id!r}, symbol={self.symbol!r}, current_price={self.current_price!r})"
+        return f"Coin(id={self.id!r}, symbol={self.symbol!r}, name={self.name!r})"
+
+
+class CoinPrice:
+    """A coin's price as of ts, which is CoinGecko's last_updated for it. The newest one is the current price."""
+
+    def __init__(self, coin_id: str, ts: datetime, price: Decimal):
+        self.coin_id = coin_id
+        self.ts = ts
+        self.price = price
+
+    def __repr__(self) -> str:
+        return f"CoinPrice(coin_id={self.coin_id!r}, ts={self.ts!r}, price={self.price!r})"
