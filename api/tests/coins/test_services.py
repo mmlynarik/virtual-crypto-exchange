@@ -1,151 +1,139 @@
 """The coin services, with CoinGecko faked over HTTP."""
 
 import asyncio
-from datetime import datetime
+import logging
+from datetime import UTC, datetime
+from decimal import Decimal
 
 import httpx
 import pytest
 
-from tests.fakes import FakeUnitOfWork
+from tests.fakes import FakeUnitOfWork, coingecko_client, market_item
 from vce.coins import services
+from vce.coins.catalogue import CATALOGUE_COIN_IDS
 from vce.coins.domain import Coin
-from vce.coins.exceptions import CoinAlreadyExists, CoinNotFound, InvalidCoinSymbol
-from vce.coins.schemas import CoinCreate
-
-MARKETS = {
-    "bitcoin": {
-        "id": "bitcoin",
-        "name": "Bitcoin",
-        "symbol": "btc",
-        "current_price": 100.0,
-        "market_cap": 1000.0,
-        "circulating_supply": 10.0,
-        "total_supply": 21.0,
-        "max_supply": 21.0,
-        "last_updated": "2026-11-26T10:00:00.000Z",
-    },
-    "ethereum": {
-        "id": "ethereum",
-        "name": "Ethereum",
-        "symbol": "eth",
-        "current_price": 50.0,
-        "market_cap": 500.0,
-        "circulating_supply": 10.0,
-        "total_supply": None,
-        "max_supply": None,
-        "last_updated": "2026-11-26T10:00:00.000Z",
-    },
-}
+from vce.coins.exceptions import CoinNotFound
 
 
-def coingecko(requests: list[str] | None = None) -> httpx.AsyncClient:
-    """CoinGecko's /coins/list and /coins/markets for MARKETS. Records the requested paths in requests."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if requests is not None:
-            requests.append(request.url.path)
-        if request.url.path == "/coins/list":
-            return httpx.Response(
-                200, json=[{"id": m["id"], "symbol": m["symbol"]} for m in MARKETS.values()]
-            )
-        if request.url.path == "/coins/markets":
-            ids = [i.strip() for i in request.url.params["ids"].split(",")]
-            return httpx.Response(200, json=[MARKETS[i] for i in ids if i in MARKETS])
-        return httpx.Response(404)
-
-    return httpx.AsyncClient(base_url="https://coingecko.test", transport=httpx.MockTransport(handler))
+def stored_coin(id: str, name: str | None = None) -> Coin:
+    return Coin(id=id, name=name or id.title(), symbol=id[:3], image_url=None, max_supply=None)
 
 
-def stored_coin(id: str = "bitcoin", symbol: str = "btc", current_price: float | None = 1.0) -> Coin:
-    return Coin(
-        id=id,
-        name=id.title(),
-        symbol=symbol,
-        current_price=current_price,
-        market_cap=None,
-        circulating_supply=None,
-        total_supply=None,
-        max_supply=None,
-        last_updated=None,
+def test_catalogue_lists_coingecko_ids_once_and_no_stablecoins():
+    assert len(CATALOGUE_COIN_IDS) == 20
+    assert len(set(CATALOGUE_COIN_IDS)) == len(CATALOGUE_COIN_IDS)
+    assert not {"tether", "usd-coin", "dai"} & set(CATALOGUE_COIN_IDS)
+
+
+def test_sync_stores_every_listed_coin_and_its_price():
+    markets = {
+        "bitcoin": market_item("bitcoin", price=95000.5),
+        "ethereum": market_item("ethereum", price=3500),
+    }
+    uow = FakeUnitOfWork()
+
+    asyncio.run(services.sync_coins(uow, coingecko_client(markets), coin_ids=["bitcoin", "ethereum"]))
+
+    assert set(uow.coins.coins) == {"bitcoin", "ethereum"}
+    prices = {(p.coin_id, p.price) for p in uow.coin_prices.prices.values()}
+    assert prices == {("bitcoin", Decimal("95000.5")), ("ethereum", Decimal(3500))}
+    assert uow.commits == 1
+
+
+@pytest.mark.parametrize("missing", ["current_price", "last_updated"])
+def test_sync_lists_a_coin_without_a_price_or_time_but_stores_no_price_for_it(missing):
+    item = market_item("bitcoin")
+    item[missing] = None
+    markets = {"bitcoin": item}
+    uow = FakeUnitOfWork()
+
+    asyncio.run(services.sync_coins(uow, coingecko_client(markets), coin_ids=["bitcoin"]))
+
+    assert set(uow.coins.coins) == {"bitcoin"}
+    assert uow.coin_prices.prices == {}
+
+
+def test_sync_without_a_coingecko_update_adds_no_price():
+    markets = {"bitcoin": market_item("bitcoin", price=95000)}
+    uow = FakeUnitOfWork()
+    client = coingecko_client(markets)
+
+    asyncio.run(services.sync_coins(uow, client, coin_ids=["bitcoin"]))
+    markets["bitcoin"]["current_price"] = 96000  # a new price, but CoinGecko's last_updated didn't change
+    asyncio.run(services.sync_coins(uow, client, coin_ids=["bitcoin"]))
+
+    assert [p.price for p in uow.coin_prices.prices.values()] == [Decimal(95000)]
+
+
+def test_sync_appends_a_newer_price():
+    markets = {"bitcoin": market_item("bitcoin", price=95000, last_updated="2026-11-29T10:00:00Z")}
+    uow = FakeUnitOfWork()
+    client = coingecko_client(markets)
+
+    asyncio.run(services.sync_coins(uow, client, coin_ids=["bitcoin"]))
+    markets["bitcoin"] = market_item("bitcoin", price=96000, last_updated="2026-11-29T10:05:00Z")
+    asyncio.run(services.sync_coins(uow, client, coin_ids=["bitcoin"]))
+
+    latest = asyncio.run(uow.coin_prices.latest(["bitcoin"]))
+    assert len(uow.coin_prices.prices) == 2
+    assert (latest["bitcoin"].price, latest["bitcoin"].ts) == (
+        Decimal(96000),
+        datetime(2026, 11, 29, 10, 5, tzinfo=UTC),
     )
 
 
-def uow_with(*coins: Coin, failing_commits: int = 0) -> FakeUnitOfWork:
-    uow = FakeUnitOfWork(failing_commits=failing_commits)
-    for coin in coins:
-        uow.coins.coins[coin.id] = coin
-    return uow
+def test_sync_updates_a_stored_coin_whose_catalogue_fields_changed():
+    markets = {"bitcoin": market_item("bitcoin", name="Bitcoin", image="https://img.test/old.png")}
+    uow = FakeUnitOfWork()
+    client = coingecko_client(markets)
+
+    asyncio.run(services.sync_coins(uow, client, coin_ids=["bitcoin"]))
+    markets["bitcoin"] = market_item("bitcoin", name="Bitcoin (BTC)", image="https://img.test/new.png")
+    asyncio.run(services.sync_coins(uow, client, coin_ids=["bitcoin"]))
+
+    coin = uow.coins.coins["bitcoin"]
+    assert (coin.name, coin.image_url) == ("Bitcoin (BTC)", "https://img.test/new.png")
 
 
-def test_add_coins_stores_the_coins_of_the_symbol():
-    uow = uow_with()
-    coins = asyncio.run(services.add_coins(CoinCreate(symbol="btc"), uow, coingecko()))
-    assert [c.id for c in coins] == ["bitcoin"]
-    assert list(uow.coins.coins) == ["bitcoin"]
-    assert uow.coins.coins["bitcoin"].current_price == 100.0
-    assert uow.coins.coins["bitcoin"].last_updated == datetime.fromisoformat("2026-11-26T10:00:00+00:00")
-    assert uow.commits == 1
+def test_sync_logs_and_skips_an_id_coingecko_does_not_know(caplog):
+    markets = {"bitcoin": market_item("bitcoin")}
+    uow = FakeUnitOfWork()
+
+    with caplog.at_level(logging.WARNING, logger="vce.coins.services"):
+        asyncio.run(services.sync_coins(uow, coingecko_client(markets), coin_ids=["bitcoin", "bitcon"]))
+
+    assert set(uow.coins.coins) == {"bitcoin"}
+    assert "bitcon" in caplog.text
 
 
-def test_add_coins_of_stored_symbol_rejected():
-    uow = uow_with(stored_coin())
-    with pytest.raises(CoinAlreadyExists):
-        asyncio.run(services.add_coins(CoinCreate(symbol="btc"), uow, coingecko()))
-    assert uow.commits == 0
+def test_sync_stores_nothing_when_coingecko_fails():
+    uow = FakeUnitOfWork()
+    client = coingecko_client({"bitcoin": market_item("bitcoin")}, status_code=429)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(services.sync_coins(uow, client, coin_ids=["bitcoin"]))
+
+    assert (uow.coins.coins, uow.coin_prices.prices, uow.commits) == ({}, {}, 0)
 
 
-def test_add_coins_stored_meanwhile_rejected():
-    # A concurrent request stored the same coins between the check and the commit
-    uow = uow_with(failing_commits=1)
-    with pytest.raises(CoinAlreadyExists):
-        asyncio.run(services.add_coins(CoinCreate(symbol="btc"), uow, coingecko()))
-    assert uow.commits == 0
+def test_get_catalogue_returns_the_stored_coins_by_name():
+    uow = FakeUnitOfWork()
+    uow.coins.coins = {
+        c.id: c for c in [stored_coin("solana"), stored_coin("bitcoin"), stored_coin("ethereum")]
+    }
+
+    coins = asyncio.run(services.get_catalogue(uow))
+
+    assert [c.id for c in coins] == ["bitcoin", "ethereum", "solana"]
 
 
-def test_add_coins_of_unknown_symbol_rejected():
-    uow = uow_with()
-    with pytest.raises(InvalidCoinSymbol):
-        asyncio.run(services.add_coins(CoinCreate(symbol="nope"), uow, coingecko()))
-    assert uow.coins.coins == {}
+def test_get_coin_returns_the_stored_coin():
+    uow = FakeUnitOfWork()
+    uow.coins.coins = {"bitcoin": stored_coin("bitcoin")}
+
+    assert asyncio.run(services.get_coin("bitcoin", uow)).id == "bitcoin"
 
 
-def test_get_coins():
-    bitcoin = stored_coin()
-    uow = uow_with(bitcoin, stored_coin("ethereum", "eth"))
-    assert asyncio.run(services.get_coins("btc", uow)) == [bitcoin]
-    assert uow.commits == 0
-
-
-def test_get_coins_of_unknown_symbol_rejected():
+def test_get_coin_of_an_unknown_id_rejected():
     with pytest.raises(CoinNotFound):
-        asyncio.run(services.get_coins("btc", uow_with()))
-
-
-def test_delete_coin():
-    uow = uow_with(stored_coin())
-    asyncio.run(services.delete_coin("bitcoin", uow))
-    assert uow.coins.coins == {}
-    assert uow.commits == 1
-
-
-def test_delete_missing_coin_rejected():
-    uow = uow_with()
-    with pytest.raises(CoinNotFound):
-        asyncio.run(services.delete_coin("bitcoin", uow))
-    assert uow.commits == 0
-
-
-def test_refresh_coins_updates_the_market_data_of_stored_coins():
-    bitcoin = stored_coin(current_price=1.0)
-    uow = uow_with(bitcoin)
-    asyncio.run(services.refresh_coins(uow, coingecko()))
-    assert (bitcoin.name, bitcoin.current_price, bitcoin.market_cap) == ("Bitcoin", 100.0, 1000.0)
-    assert uow.commits == 1
-
-
-def test_refresh_coins_without_stored_coins_does_nothing():
-    requests: list[str] = []
-    uow = uow_with()
-    asyncio.run(services.refresh_coins(uow, coingecko(requests)))
-    assert requests == []
-    assert uow.commits == 0
+        asyncio.run(services.get_coin("bitcon", FakeUnitOfWork()))

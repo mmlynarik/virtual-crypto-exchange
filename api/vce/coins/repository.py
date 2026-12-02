@@ -1,61 +1,85 @@
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from datetime import datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import select, true
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
-from vce.coins.domain import Coin
-from vce.utils import get_logger
+from vce.coins.domain import Coin, CoinPrice
+from vce.coins.orm import coin_price_table, coin_table
 
-LOGGER = get_logger(__name__)
+# What an upsert overwrites on a stored coin
+CATALOGUE_FIELDS = ("name", "symbol", "image_url", "max_supply")
 
 
 class CoinRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    async def add(self, coin: Coin):
-        self.session.add(coin)
-        LOGGER.info("New coin added to database: %s", coin)
-
-    async def exists(self, symbol: str) -> bool:
-        stmt = select(Coin).where(Coin.symbol == symbol)  # type: ignore
-        result = await self.session.execute(stmt)
-        return bool(result.scalars().all())
-
-    async def get_by_symbol(self, symbol: str) -> list[Coin]:
-        stmt = select(Coin).where(Coin.symbol == symbol)  # type: ignore
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
-
     async def get_by_id(self, id: str) -> Coin | None:
         return await self.session.get(Coin, id)
 
-    async def list(self) -> list[Coin]:
-        stmt = select(Coin)
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
-
-    async def delete(self, id: str):
-        obj = await self.session.get(Coin, id)
-        await self.session.delete(obj)
-
-    # Sequence, not list: inside this class, list is the method above
-    async def update_market_data(self, coins: Sequence[Coin]):
-        """Bulk UPDATE by id of the stored coins' market data from these; name and symbol stay."""
+    async def upsert(self, coins: Sequence[Coin]) -> None:
+        """Insert new coins, and update the catalogue fields of stored ones. Core, not session.add: an ORM add
+        would fail the whole transaction on the first stored coin instead of updating it."""
         if not coins:
             return
-        await self.session.execute(
-            update(Coin),
-            [
-                {
-                    "id": c.id,
-                    "current_price": c.current_price,
-                    "market_cap": c.market_cap,
-                    "circulating_supply": c.circulating_supply,
-                    "total_supply": c.total_supply,
-                    "max_supply": c.max_supply,
-                    "last_updated": c.last_updated,
-                }
-                for c in coins
-            ],
+        stmt = insert(coin_table)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["id"], set_={field: stmt.excluded[field] for field in CATALOGUE_FIELDS}
         )
+        await self.session.execute(
+            stmt, [{"id": c.id, **{field: getattr(c, field) for field in CATALOGUE_FIELDS}} for c in coins]
+        )
+
+    async def existing_ids(self, ids: Iterable[str]) -> list[str]:
+        """Which of these ids are in the catalogue, in the given order."""
+        ids = [*ids]
+        result = await self.session.execute(select(coin_table.c.id).where(coin_table.c.id.in_(ids)))
+        stored = set(result.scalars())
+        return [id for id in ids if id in stored]
+
+    # Last: after it, `list` in this class's annotations would mean this method, not the builtin
+    async def list(self) -> list[Coin]:
+        result = await self.session.execute(select(Coin).order_by(coin_table.c.name))
+        return list(result.scalars().all())
+
+
+class CoinPriceRepository:
+    """Every price read goes through here. Each query reads one coin at a time from the (coin_id, ts) primary
+    key, so it stays fast however long the history grows. Never read the newest prices with DISTINCT ON
+    (coin_id): Postgres can't skip through the index to the next coin, so it would read the whole history
+    """
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def add(self, prices: Sequence[CoinPrice]) -> None:
+        """Insert the prices. One already stored for the same coin and time is skipped. Core, not session.add:
+        an ORM add would fail the whole transaction on the first duplicate instead of skipping it."""
+        if not prices:
+            return
+        stmt = insert(coin_price_table).on_conflict_do_nothing(index_elements=["coin_id", "ts"])
+        await self.session.execute(
+            stmt, [{"coin_id": p.coin_id, "ts": p.ts, "price": p.price} for p in prices]
+        )
+
+    async def latest(self, coin_ids: Sequence[str], at: datetime | None = None) -> dict[str, CoinPrice]:
+        """The newest price per coin, or the newest at or before `at`. A coin with none, or not in the
+        catalogue, is left out. One LATERAL primary-key lookup per coin."""
+        if not coin_ids:
+            return {}
+        newest = select(coin_price_table).where(coin_price_table.c.coin_id == coin_table.c.id)
+        if at is not None:
+            newest = newest.where(coin_price_table.c.ts <= at)
+        newest_lateral = newest.order_by(coin_price_table.c.ts.desc()).limit(1).lateral("newest")
+        price = aliased(CoinPrice, newest_lateral)
+        stmt = (
+            select(price)
+            .select_from(coin_table)
+            .join(newest_lateral, true())
+            .where(coin_table.c.id.in_(coin_ids))
+        )
+        result = await self.session.execute(stmt)
+        return {p.coin_id: p for p in result.scalars()}

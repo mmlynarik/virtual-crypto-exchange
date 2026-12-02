@@ -1,45 +1,63 @@
+import json
+from collections.abc import Sequence
 from datetime import datetime
+from decimal import Decimal
+from typing import Any, Self
 
 from httpx import AsyncClient
+from pydantic.dataclasses import dataclass
 
-from vce.coins.domain import Coin
-from vce.coins.exceptions import InvalidCoinSymbol
 from vce.settings import VS_CURRENCY
 
-
-async def get_coin_ids_from_symbol(coin_client: AsyncClient, symbol: str) -> list[str]:
-    url = "/coins/list"
-    res = await coin_client.get(url)
-    ids = []
-    for coin in res.json():
-        if coin["symbol"] == symbol:
-            ids.append(coin["id"])
-    if not ids:
-        raise InvalidCoinSymbol(f"Symbol {symbol} does not exist")
-    return ids
+MARKETS_PAGE_SIZE = 250
 
 
-async def get_coins_data(
-    coin_client: AsyncClient, ids: list[str], vs_currency: str = VS_CURRENCY
-) -> list[Coin]:
-    ids_string = ", ".join(ids)
-    url = "/coins/markets"
-    res = await coin_client.get(url, params={"ids": ids_string, "vs_currency": vs_currency})
-    coins = []
-    for coin in res.json():
-        coins.append(
-            Coin(
-                id=coin["id"],
-                name=coin["name"],
-                symbol=coin["symbol"],
-                current_price=coin["current_price"],
-                market_cap=coin["market_cap"],
-                circulating_supply=coin["circulating_supply"],
-                total_supply=coin["total_supply"],
-                max_supply=coin["max_supply"],
-                last_updated=(
-                    datetime.fromisoformat(coin["last_updated"]) if coin["last_updated"] is not None else None
-                ),
-            )
+@dataclass(frozen=True)
+class CoinSyncData:
+    """One coin as CoinGecko's /coins/markets describes it: its catalogue data and its current price. price and
+    price_ts are None when CoinGecko gave none. Plain values only, so this module knows nothing of the domain:
+    sync_coins turns them into a Coin and a CoinPrice."""
+
+    id: str
+    name: str
+    symbol: str
+    image_url: str | None
+    max_supply: Decimal | None
+    price: Decimal | None
+    price_ts: datetime | None
+
+    @classmethod
+    def from_json(cls, item: dict[str, Any]) -> Self:
+        """JSON numbers arrive as Decimal or int, and times as ISO strings: pydantic converts both."""
+        return cls(
+            id=item["id"],
+            name=item["name"],
+            symbol=item["symbol"],
+            image_url=item["image"],
+            max_supply=item["max_supply"],
+            price=item["current_price"],
+            price_ts=item["last_updated"],
         )
+
+
+async def get_markets(
+    coin_client: AsyncClient, ids: Sequence[str], vs_currency: str = VS_CURRENCY
+) -> list[CoinSyncData]:
+    """The coins CoinGecko knows among ids, each with its price in vs_currency. An unknown id is simply missing
+    from the result. Raises httpx.HTTPStatusError for an error response, e.g. when rate-limited."""
+    coins = []
+    for start in range(0, len(ids), MARKETS_PAGE_SIZE):
+        batch = ids[start : start + MARKETS_PAGE_SIZE]
+        res = await coin_client.get(
+            "/coins/markets",
+            params={
+                "ids": ",".join(batch),
+                "vs_currency": vs_currency,
+                "per_page": MARKETS_PAGE_SIZE,
+                "page": 1,  # a batch never has more ids than fit on one page, so page 1 holds all of them
+            },
+        )
+        res.raise_for_status()
+        items = json.loads(res.text, parse_float=Decimal)  # Decimal straight from the JSON text, no float
+        coins += [CoinSyncData.from_json(item) for item in items]
     return coins

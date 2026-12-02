@@ -1,6 +1,6 @@
 # Plan: Home screen, phase 1 (market data and watchlist)
 
-Status: **in progress**. Step 1 is done; the table below tracks each step.
+Status: **in progress**. Steps 1 and 2 are done; the table below tracks each step.
 
 Phase 1 of [home-screen-analysis.md](home-screen-analysis.md), which holds the design. This file only orders the
 work. Phase 1 is backend only: it ends at tested endpoints (`GET /coins`, `GET /coins/{id}`, the `/watchlist`
@@ -26,7 +26,7 @@ routes) and a running sync process.
 | # | Issue title | Branch | Blocked by | Manual release step | Status |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Step 1 · Database tests against Postgres | `home/1-test-db` | — | — | done |
-| 2 | Step 2 · Coin catalogue and price history | `home/2-coin-catalogue` | 1 | — | — |
+| 2 | Step 2 · Coin catalogue and price history | `home/2-coin-catalogue` | 1 | — | done |
 | 3 | Step 3 · Price sync process | `home/3-sync-process` | 2 | **Yes:** start `sync` on the server | — |
 | 4 | Step 4 · Price series | `home/4-price-series` | 2 | — | — |
 | 5 | Step 5 · Watchlist domain and tables | `home/5-watchlist-storage` | 2 | — | — |
@@ -141,7 +141,7 @@ read-only, so look-alike tokens can't be added and coins can't be deleted throug
     `circulating_supply`, `total_supply` and `last_updated`; delete all rows.
   - Create `coin_price` (`coin_id`, `ts`, `price Numeric(38, 18)`, primary key `(coin_id, ts)`).
 - **Domain:** `Coin` (catalogue only), `CoinPrice`, and `CATALOGUE_COIN_IDS` in `api/vce/coins/catalogue.py`.
-- **CoinGecko adapter:** `CoinMarket` and `get_markets` (batches of 250 ids, `page=1`, `Decimal` parsing,
+- **CoinGecko adapter:** `CoinSyncData` and `get_markets` (batches of 250 ids, `page=1`, `Decimal` parsing,
   `raise_for_status`), replacing `get_coins_data` and `get_coin_ids_from_symbol`.
 - **Repositories:** `CoinRepository.upsert` and `existing_ids`; `CoinPriceRepository.add` and `latest`;
   `uow.coin_prices`; the matching fakes in `api/tests/fakes.py`.

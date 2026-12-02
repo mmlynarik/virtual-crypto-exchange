@@ -1,12 +1,11 @@
 ---
 name: fastapi-router
-description: Architectural rules for FastAPI routes in the vce API, taken from the auth domain (vce/auth/router.py), which is the reference implementation. Use when adding, changing, reviewing or testing an endpoint or a domain's router.py, mapping domain exceptions to HTTP errors, adding a dependency such as UnitOfWork, CoinClient, GithubClient or CurrentUser, choosing status codes or response bodies, or writing request/response schemas.
+description: Architectural rules for FastAPI routes in the vce API, taken from the auth domain (vce/auth/router.py), which is the reference implementation. Use when adding, changing, reviewing or testing an endpoint or a domain's router.py, mapping domain exceptions to HTTP errors, adding a dependency such as UnitOfWork, GithubClient or CurrentUser, choosing status codes or response bodies, or writing request/response schemas.
 ---
 
 # FastAPI routes
 
-`vce/auth/router.py` is the reference. Read it next to this file before you write a route. The coin
-router predates these rules (see "Known deviations"); don't copy its patterns.
+`vce/auth/router.py` is the reference. Read it next to this file before you write a route.
 
 ## 1. Layout and wiring
 
@@ -55,7 +54,6 @@ Write every injected value as an `Annotated` alias, so a route signature reads `
 | Alias | Defined in | Gives |
 |---|---|---|
 | `UnitOfWork` | `vce/dependencies.py` | a fresh, unopened `SqlAlchemyUnitOfWork` |
-| `CoinClient` | `vce/dependencies.py` | the lifespan's CoinGecko `httpx.AsyncClient` (base URL `COIN_API_URL`) |
 | `GithubClient` | `vce/dependencies.py` | the lifespan's GitHub API `httpx.AsyncClient` (base URL `GITHUB_API_URL`, GitHub `Accept` header) |
 | `CurrentUser` | `vce/auth/dependencies.py` | the authenticated `User`, or a 401 |
 
@@ -219,12 +217,3 @@ def test_link_pending_router_errors(monkeypatch, raised, status):
 - [ ] Correct method and status (201 / 204 with `Response`). Secrets only in POST bodies.
 - [ ] A protected route takes `user: CurrentUser` and doesn't mutate it.
 - [ ] Router tests cover each exception mapping. Service tests cover the logic.
-
-## Known deviations (don't copy)
-
-`vce/coins/router.py` is older:
-- It answers 422 for an already existing resource (should be 409).
-- `delete_coin_from_id` returns an untyped `{"message": "OK"}` (should be 204).
-- It imports the service functions by name.
-
-Follow this skill for new code, and align coins when you touch it, if the change stays in scope.

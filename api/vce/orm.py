@@ -2,8 +2,8 @@ from sqlalchemy.orm import registry, relationship
 
 from vce.auth.domain import RefreshToken
 from vce.auth.orm import refresh_token_table
-from vce.coins.domain import Coin
-from vce.coins.orm import coin_table
+from vce.coins.domain import Coin, CoinPrice
+from vce.coins.orm import coin_price_table, coin_table
 from vce.db import metadata
 from vce.user.domain import User
 from vce.user.orm import user_table
@@ -16,6 +16,7 @@ def start_orm_mappers():
     if mapper_registry.mappers:
         return
     mapper_registry.map_imperatively(Coin, coin_table)
+    mapper_registry.map_imperatively(CoinPrice, coin_price_table)
     mapper_registry.map_imperatively(
         User,
         user_table,
