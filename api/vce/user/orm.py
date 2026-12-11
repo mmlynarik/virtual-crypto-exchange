@@ -16,7 +16,7 @@ from vce.settings import EMAIL_MAX_LENGTH
 user_table = Table(
     "user",
     metadata,
-    Column("id", UUID(as_uuid=True), primary_key=True),
+    Column("id", UUID, primary_key=True),
     Column("email", String(EMAIL_MAX_LENGTH)),
     Column("password", String(256)),
     Column("salt", String(64)),

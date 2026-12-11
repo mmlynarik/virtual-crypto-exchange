@@ -574,7 +574,7 @@ Design choices:
 
 ```python
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Self
 from uuid import UUID
 
@@ -585,7 +585,8 @@ class WatchlistItem:
     def __init__(self, coin_id: str, position: int, created_at: datetime | None = None):
         self.coin_id = coin_id
         self.position = position
-        self.created_at = created_at
+        # Not left to the server default: a coin removed and added back in one flush is an UPDATE of its row
+        self.created_at = created_at or datetime.now(UTC)
 
     def __repr__(self) -> str:
         return f"WatchlistItem(coin_id={self.coin_id!r}, position={self.position!r})"
@@ -658,6 +659,10 @@ Design choices:
   tested, without a database.
 - **`sorted(...) != sorted(...)`** compares the two lists as multisets, so it catches a missing coin, an
   extra coin and a duplicate in one check.
+- **`WatchlistItem.created_at` is set in Python.** A coin removed and added back before one commit has the
+  same primary key as the deleted row, so SQLAlchemy stores it as an `UPDATE` of that row (a "row switch").
+  An item that left `created_at` as `None` for the server default would write `NULL` there and fail the
+  `NOT NULL`. Found by the repository test for exactly that case.
 
 #### Mapping (`vce/orm.py`)
 
@@ -684,6 +689,7 @@ mapper_registry.map_imperatively(
             WatchlistItem,
             order_by=watchlist_item_table.c.position,
             cascade="all, delete-orphan",
+            passive_deletes=True,
             lazy="raise",
         ),
     },
@@ -693,7 +699,10 @@ mapper_registry.map_imperatively(WatchlistItem, watchlist_item_table)
 
 - `lazy="raise"`, as on `User.refresh_tokens`: the repositories load the children explicitly with
   `selectinload`. `WalletRepository.lock(user_id)` and `WatchlistRepository.lock(user_id)` run
-  `SELECT … FOR UPDATE` on the parent row and then load the children.
+  `SELECT … FOR UPDATE` on the parent row and then load the children, with `populate_existing` so that
+  children already in the session are replaced by what was read after the lock.
+- `passive_deletes=True` on `Watchlist.items`, as on `User.refresh_tokens`: deleting a watchlist leaves its
+  items to the database's `ON DELETE CASCADE` instead of loading them first.
 - `LedgerEntry` has no relationship. `LedgerRepository` adds entries and lists them for the portfolio
   history, so there's never a reason to load them through a wallet.
 
@@ -720,7 +729,7 @@ from vce.settings import CASH_DECIMALS, CASH_PRECISION, COIN_DECIMALS, COIN_PREC
 wallet_table = Table(
     "wallet",
     metadata,
-    Column("user_id", UUID(as_uuid=True), ForeignKey("user.id", ondelete="CASCADE"), primary_key=True),
+    Column("user_id", UUID, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True),
     Column("cash", Numeric(CASH_PRECISION, CASH_DECIMALS), nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint("cash >= 0", name="ck_wallet_cash_not_negative"),
@@ -729,7 +738,7 @@ wallet_table = Table(
 holding_table = Table(
     "holding",
     metadata,
-    Column("user_id", UUID(as_uuid=True), ForeignKey("wallet.user_id", ondelete="CASCADE"), nullable=False),
+    Column("user_id", UUID, ForeignKey("wallet.user_id", ondelete="CASCADE"), nullable=False),
     Column("coin_id", String(256), ForeignKey("coin.id", ondelete="RESTRICT"), nullable=False),
     Column("amount", Numeric(COIN_PRECISION, COIN_DECIMALS), nullable=False),
     PrimaryKeyConstraint("user_id", "coin_id", name="pk_holding"),
@@ -739,8 +748,8 @@ holding_table = Table(
 ledger_entry_table = Table(
     "ledger_entry",
     metadata,
-    Column("id", UUID(as_uuid=True), primary_key=True),
-    Column("user_id", UUID(as_uuid=True), ForeignKey("wallet.user_id", ondelete="CASCADE"), nullable=False),
+    Column("id", UUID, primary_key=True),
+    Column("user_id", UUID, ForeignKey("wallet.user_id", ondelete="CASCADE"), nullable=False),
     Column("kind", String(16), nullable=False),
     Column("cash_amount", Numeric(CASH_PRECISION, CASH_DECIMALS), nullable=False),
     Column("coin_id", String(256), ForeignKey("coin.id", ondelete="RESTRICT")),
