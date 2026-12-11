@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Self
+from uuid import UUID
 
 import httpx
 import jwt
@@ -19,6 +20,7 @@ from vce.settings import (
 )
 from vce.uow import AbstractUnitOfWork, UniqueViolation
 from vce.user.domain import User
+from vce.watchlist.domain import Watchlist
 
 # Generated with Node (same call as web/src/lib/auth/passwordHasher.ts):
 # crypto.scrypt("pässword 123".normalize(), "a1b2c3d4e5f60718293a4b5c6d7e8f90", 64)
@@ -205,6 +207,20 @@ class InMemoryCoinPriceRepo:
         return series
 
 
+class InMemoryWatchlistRepo:
+    def __init__(self):
+        self.watchlists: dict[UUID, Watchlist] = {}
+
+    async def add(self, watchlist: Watchlist) -> None:
+        self.watchlists[watchlist.user_id] = watchlist
+
+    async def get(self, user_id: UUID) -> Watchlist | None:
+        return self.watchlists.get(user_id)
+
+    async def lock(self, user_id: UUID) -> Watchlist | None:
+        return self.watchlists.get(user_id)
+
+
 # The repositories with their attributes, and the rows with their fields
 type _Snapshot = tuple[list[tuple[Any, dict[str, Any]]], list[tuple[Any, dict[str, Any]]]]
 
@@ -222,6 +238,7 @@ class FakeUnitOfWork(AbstractUnitOfWork):
     refresh_tokens: Any
     coins: Any
     coin_prices: Any
+    watchlists: Any
 
     def __init__(
         self,
@@ -229,6 +246,7 @@ class FakeUnitOfWork(AbstractUnitOfWork):
         refresh_tokens: Any = None,
         coins: Any = None,
         coin_prices: Any = None,
+        watchlists: Any = None,
         failing_commits: int = 0,
         concurrent_write: Callable[[], None] | None = None,
     ):
@@ -236,6 +254,7 @@ class FakeUnitOfWork(AbstractUnitOfWork):
         self.refresh_tokens = refresh_tokens if refresh_tokens is not None else FakeTokenRepo()
         self.coins = coins if coins is not None else InMemoryCoinRepo()
         self.coin_prices = coin_prices if coin_prices is not None else InMemoryCoinPriceRepo()
+        self.watchlists = watchlists if watchlists is not None else InMemoryWatchlistRepo()
         self.failing_commits = failing_commits
         self.concurrent_write = concurrent_write
         self.commits = 0
@@ -265,23 +284,33 @@ class FakeUnitOfWork(AbstractUnitOfWork):
         self._committed = self._snapshot()
 
     def _repos(self) -> list[Any]:
-        return [self.users, self.refresh_tokens, self.coins, self.coin_prices]
+        return [self.users, self.refresh_tokens, self.coins, self.coin_prices, self.watchlists]
 
     def _snapshot(self) -> _Snapshot:
         """The repositories' attributes, with their lists and dicts of rows copied, and each row's fields."""
         repos = []
-        rows = {}
+        rows: dict[int, tuple[Any, dict[str, Any]]] = {}
         for repo in self._repos():
             state = {}
             for name, value in vars(repo).items():
                 if isinstance(value, list | dict):
                     state[name] = copy.copy(value)
-                    for row in value.values() if isinstance(value, dict) else value:
-                        rows[id(row)] = (row, dict(vars(row)))
+                    self._snapshot_rows(value.values() if isinstance(value, dict) else value, rows)
                 else:
                     state[name] = value
             repos.append((repo, state))
         return repos, list(rows.values())
+
+    @classmethod
+    def _snapshot_rows(cls, values: Iterable[Any], rows: dict[int, tuple[Any, dict[str, Any]]]) -> None:
+        """Each row's fields, with list fields copied, and the rows in those lists too (a watchlist's items)."""
+        for row in values:
+            if id(row) in rows or not hasattr(row, "__dict__"):
+                continue
+            rows[id(row)] = (row, {name: copy.copy(value) for name, value in vars(row).items()})
+            for value in vars(row).values():
+                if isinstance(value, list):
+                    cls._snapshot_rows(value, rows)
 
     @staticmethod
     def _restore(snapshot: _Snapshot) -> None:
@@ -291,7 +320,7 @@ class FakeUnitOfWork(AbstractUnitOfWork):
             repo.__dict__.update({name: copy.copy(value) for name, value in state.items()})
         for row, fields in rows:
             row.__dict__.clear()
-            row.__dict__.update(fields)
+            row.__dict__.update({name: copy.copy(value) for name, value in fields.items()})
 
 
 def password_user(github_id: int | None = None) -> User:

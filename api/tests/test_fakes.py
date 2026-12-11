@@ -6,9 +6,10 @@ from decimal import Decimal
 
 import pytest
 
-from tests.fakes import FakeUnitOfWork, password_user
+from tests.fakes import USER_ID, FakeUnitOfWork, password_user
 from vce.coins.domain import CoinPrice
 from vce.uow import UniqueViolation
+from vce.watchlist.domain import Watchlist
 
 
 def test_uncommitted_add_is_rolled_back_when_the_block_ends():
@@ -117,3 +118,25 @@ def test_fake_price_series_matches_the_repository():
         "bitcoin": [(grid[0], Decimal(100)), (grid[1], Decimal(100)), (grid[2], Decimal(101))],
         "ethereum": [(grid[2], Decimal(50))],
     }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda wl: wl.add("solana"),  # appends to the items list in place
+        lambda wl: wl.remove("bitcoin"),  # replaces the list, and renumbers the item left
+        lambda wl: wl.reorder(["ethereum", "bitcoin"]),  # renumbers the items
+    ],
+)
+def test_uncommitted_watchlist_change_is_rolled_back(change):
+    watchlist = Watchlist.default(USER_ID, ["bitcoin", "ethereum"])
+    uow = FakeUnitOfWork()
+    uow.watchlists.watchlists[USER_ID] = watchlist
+
+    async def main():
+        async with uow:
+            change(await uow.watchlists.lock(USER_ID))
+
+    asyncio.run(main())
+    assert uow.watchlists.watchlists[USER_ID] is watchlist
+    assert [(item.coin_id, item.position) for item in watchlist.items] == [("bitcoin", 0), ("ethereum", 1)]

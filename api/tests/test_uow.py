@@ -51,6 +51,7 @@ def test_sqlalchemy_uow_opens_a_session_per_block_and_closes_it():
                 is uow.refresh_tokens.session
                 is uow.coins.session
                 is uow.coin_prices.session
+                is uow.watchlists.session
                 is sessions[-1]
             )
             await uow.commit()
