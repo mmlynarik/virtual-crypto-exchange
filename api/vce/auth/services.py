@@ -19,10 +19,12 @@ from vce.auth.security import (
     create_refresh_token,
     decode_token,
 )
+from vce.settings import DEFAULT_WATCHLIST_COIN_IDS
 from vce.uow import AbstractUnitOfWork, UniqueViolation
 from vce.user.domain import User
 from vce.user.exceptions import CannotLinkGithub, UserAlreadyExists
 from vce.utils import get_logger
+from vce.watchlist.domain import Watchlist
 
 LOGGER = get_logger(__name__)
 
@@ -42,6 +44,15 @@ async def _start_session(user_id: UUID, uow: AbstractUnitOfWork) -> TokenPair:
     return await _issue_token_pair(user_id, uow, family_id=uuid.uuid7())
 
 
+async def _add_new_account(user: User, uow: AbstractUnitOfWork) -> None:
+    """The one place a new user is added, with what every user starts with: the default watchlist, of the
+    default coins in the catalogue. Runs in the caller's unit of work, so its commit stores all of it or
+    nothing."""
+    await uow.users.add(user)
+    coin_ids = await uow.coins.existing_ids(DEFAULT_WATCHLIST_COIN_IDS)
+    await uow.watchlists.add(Watchlist.default(user.id, coin_ids))
+
+
 async def register_with_password(
     creds: EmailRegisterCredentials, uow: AbstractUnitOfWork
 ) -> RegisterResponse:
@@ -49,7 +60,7 @@ async def register_with_password(
         if await uow.users.get_by_email(creds.email):
             raise UserAlreadyExists
         user = User.from_password(email=creds.email, password=creds.password)
-        await uow.users.add(user)
+        await _add_new_account(user, uow)
         tokens = await _start_session(user.id, uow)
         try:
             await uow.commit()
@@ -97,7 +108,7 @@ async def _register_github_user(github_user: GithubUser, uow: AbstractUnitOfWork
     returned; when a concurrent registration took the email, UserAlreadyExists is raised for the router.
     """
     user = User.from_github(github_id=github_user.id, email=github_user.email)
-    await uow.users.add(user)
+    await _add_new_account(user, uow)
     try:
         await uow.commit()
     except UniqueViolation as e:

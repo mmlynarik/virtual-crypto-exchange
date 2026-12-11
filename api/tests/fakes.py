@@ -175,6 +175,17 @@ class InMemoryCoinRepo:
         return sorted(self.coins.values(), key=lambda c: c.name)
 
 
+def coin(id: str) -> Coin:
+    return Coin(id=id, name=id.title(), symbol=id[:3], image_url=None, max_supply=None)
+
+
+def catalogue(*ids: str) -> InMemoryCoinRepo:
+    """A coin repository holding the coins ids, as after a sync."""
+    coins = InMemoryCoinRepo()
+    coins.coins = {id: coin(id) for id in ids}
+    return coins
+
+
 # What CoinRepository.upsert updates on a stored coin
 CATALOGUE_FIELDS = ["name", "symbol", "image_url", "max_supply"]
 
