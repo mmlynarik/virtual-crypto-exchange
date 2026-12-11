@@ -9,6 +9,7 @@ from tests.fakes import (
     USER_ID,
     FakeUnitOfWork,
     InMemoryUsersRepo,
+    catalogue,
 )
 from vce.auth import services
 from vce.auth.schemas import (
@@ -46,12 +47,31 @@ def test_register_creates_user_and_session_in_one_transaction():
     assert uow.commits == 1
 
 
+@pytest.mark.parametrize(
+    ("catalogue_ids", "watched"),
+    [
+        (["ethereum", "solana", "bitcoin"], ["bitcoin", "ethereum"]),
+        (["ethereum"], ["ethereum"]),  # a default coin that isn't in the catalogue is skipped
+        ([], []),  # before the sync's first run
+    ],
+)
+def test_register_creates_the_default_watchlist(catalogue_ids, watched):
+    uow = FakeUnitOfWork(coins=catalogue(*catalogue_ids))
+    register = EmailRegisterCredentials(email="a@example.com", password="correct horse")
+    response = asyncio.run(services.register_with_password(register, uow))
+    assert list(uow.watchlists.watchlists) == [response.user_id]
+    assert uow.watchlists.watchlists[response.user_id].coin_ids == watched
+    assert uow.commits == 1
+
+
 def test_concurrent_registration_raises_user_already_exists():
     # A concurrent registration inserted the same email between the existence check and the commit
-    uow = FakeUnitOfWork(failing_commits=1)
+    uow = FakeUnitOfWork(coins=catalogue("bitcoin", "ethereum"), failing_commits=1)
     register = EmailRegisterCredentials(email="a@example.com", password="correct horse")
     with pytest.raises(UserAlreadyExists):
         asyncio.run(services.register_with_password(register, uow))
+    assert uow.users.users == []
+    assert uow.watchlists.watchlists == {}
     assert uow.commits == 0
 
 

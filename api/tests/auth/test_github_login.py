@@ -11,6 +11,8 @@ from tests.fakes import (
     USER_ID,
     FakeUnitOfWork,
     InMemoryGithubUsersRepo,
+    InMemoryWatchlistRepo,
+    catalogue,
     github_client,
 )
 from vce.auth import router as auth_router
@@ -63,24 +65,52 @@ def test_github_first_login_stores_email(login_github):
     assert len(users.users) == 1
 
 
+def test_github_first_login_creates_the_default_watchlist(login_github):
+    users, watchlists = InMemoryGithubUsersRepo(), InMemoryWatchlistRepo()
+    coins = catalogue("ethereum", "solana", "bitcoin")
+    login_github(users, PRIMARY, coins=coins, watchlists=watchlists)
+    [user] = users.users
+    assert list(watchlists.watchlists) == [user.id]
+    assert watchlists.watchlists[user.id].coin_ids == ["bitcoin", "ethereum"]
+
+    # A later login leaves it alone
+    watchlists.watchlists[user.id].remove("bitcoin")
+    login_github(users, PRIMARY, coins=coins, watchlists=watchlists)
+    assert watchlists.watchlists[user.id].coin_ids == ["ethereum"]
+
+
 def test_github_first_login_after_concurrent_registration_logs_in(login_github):
     # A concurrent first login with the same GitHub account registered it between the checks and the commit
-    users = InMemoryGithubUsersRepo()
+    users, watchlists = InMemoryGithubUsersRepo(), InMemoryWatchlistRepo()
     winner = User(id=USER_ID, email="octo@example.com", password=None, salt=None, github_id=7)
     tokens = login_github(
-        users, PRIMARY, failing_commits=1, concurrent_write=lambda: users.users.append(winner)
+        users,
+        PRIMARY,
+        failing_commits=1,
+        concurrent_write=lambda: users.users.append(winner),
+        coins=catalogue("bitcoin", "ethereum"),
+        watchlists=watchlists,
     )
     assert decode_token(tokens.access_token, expected_type="access")["userId"] == USER_ID
     assert users.users == [winner]
+    assert watchlists.watchlists == {}  # the winner's own sign-up adds its watchlist, not this login
 
 
 def test_github_first_login_with_email_taken_meanwhile_raises_user_already_exists(login_github):
     # A concurrent registration took the GitHub email between the checks and the commit
-    users = InMemoryGithubUsersRepo()
+    users, watchlists = InMemoryGithubUsersRepo(), InMemoryWatchlistRepo()
     winner = User(id=USER_ID, email="octo@example.com", password="x", salt="y", github_id=None)
     with pytest.raises(UserAlreadyExists):
-        login_github(users, PRIMARY, failing_commits=1, concurrent_write=lambda: users.users.append(winner))
+        login_github(
+            users,
+            PRIMARY,
+            failing_commits=1,
+            concurrent_write=lambda: users.users.append(winner),
+            coins=catalogue("bitcoin", "ethereum"),
+            watchlists=watchlists,
+        )
     assert users.users == [winner]
+    assert watchlists.watchlists == {}
 
 
 def test_github_login_leaves_the_stored_email_alone(login_github):
